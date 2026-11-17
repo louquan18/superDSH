@@ -246,10 +246,74 @@ test('parseReportStatus builds a soft status and rejects empty reports', () => {
 
   assert.equal(parseReportStatus({}, 1), undefined)
   assert.equal(parseReportStatus(null, 1), undefined)
-  assert.equal(parseReportStatus({ done: 'not-an-array' }, 1), undefined)
+  // 非字符串/非数组的值直接忽略；只有 done 没有 goal 仍算空上报
+  assert.deepEqual(parseReportStatus({ goal: 'g', done: 42 }, 1)!.done, [])
+  // 只有列表内容、没有 goal 时仍然收下（只是 goal 为空），不整份丢掉
+  const noGoal = parseReportStatus({ done: '有内容但没有 goal' }, 1)
+  assert.ok(noGoal)
+  assert.equal(noGoal!.goal, '')
+  assert.deepEqual(noGoal!.done, ['有内容但没有 goal'])
 
   const capped = parseReportStatus({ done: Array.from({ length: 25 }, (_, i) => `d${i}`) }, 1)
   assert.equal(capped!.done.length, 20)
   const long = parseReportStatus({ goal: 'x'.repeat(2_000) }, 1)
   assert.equal(long!.goal.length, 1_000)
+})
+
+test('I-39 parseReportStatus 接受字符串 / 数组 / 混合，并统一归一化成数组', () => {
+  // ① 纯字符串：按换行 / 中文分号 / 英文分号拆
+  const fromString = parseReportStatus(
+    {
+      goal: '修复 I-39 入参',
+      done: '读完清单\n定位到 parseReportStatus；改 schema',
+      next: '1) 加测试\n2) 跑 verify',
+      blockers: '等用户拍板，暂不阻塞',
+      decisions: '是否顺带改 submit_plan？',
+    },
+    1,
+  )
+  assert.ok(fromString)
+  assert.deepEqual(fromString!.done, ['读完清单', '定位到 parseReportStatus', '改 schema'])
+  assert.deepEqual(fromString!.next, ['加测试', '跑 verify'])
+  assert.deepEqual(fromString!.blockers, ['等用户拍板，暂不阻塞'], '中文逗号不能被当成分隔符')
+  assert.deepEqual(fromString!.decisions, ['是否顺带改 submit_plan？'])
+
+  // ② 数组形式保持向后兼容
+  const fromArray = parseReportStatus({ goal: 'g', done: ['a', 'b'], next: ['c'] }, 1)
+  assert.deepEqual(fromArray!.done, ['a', 'b'])
+  assert.deepEqual(fromArray!.next, ['c'])
+  assert.deepEqual(fromArray!.blockers, [])
+  assert.deepEqual(fromArray!.decisions, [])
+
+  // ③ 混合：同一份上报里有的字段字符串、有的数组
+  const mixed = parseReportStatus({ goal: 'g', done: 'a；b', next: ['c', 'd'] }, 1)
+  assert.deepEqual(mixed!.done, ['a', 'b'])
+  assert.deepEqual(mixed!.next, ['c', 'd'])
+
+  // ④ 空 / 缺字段 → 空数组（不报错）
+  const bare = parseReportStatus({ goal: 'g' }, 1)
+  assert.deepEqual(bare!.done, [])
+  assert.deepEqual(bare!.next, [])
+  assert.deepEqual(bare!.blockers, [])
+  assert.deepEqual(bare!.decisions, [])
+  const empties = parseReportStatus(
+    { goal: 'g', done: '', next: [], blockers: '   ', decisions: ['', '  '] },
+    1,
+  )
+  assert.deepEqual(empties!.done, [])
+  assert.deepEqual(empties!.next, [])
+  assert.deepEqual(empties!.blockers, [])
+  assert.deepEqual(empties!.decisions, [])
+
+  // ⑤ 中文标点与长文本：按行拆后仍逐条截断到 500 字、最多 20 条，且不切坏中文
+  const many = parseReportStatus(
+    { goal: 'g', done: Array.from({ length: 25 }, (_, i) => `第 ${i} 项`).join('\n') },
+    1,
+  )
+  assert.equal(many!.done.length, 20)
+  const long = parseReportStatus({ goal: 'g', done: '排查：第一，读清单、第二，看日志；' + '啊'.repeat(900) }, 1)
+  assert.equal(long!.done.length, 2)
+  assert.equal(long!.done[0], '排查：第一，读清单、第二，看日志', '中文标点原样保留')
+  assert.equal(long!.done[1]!.length, 500)
+  assert.ok(long!.done[1]!.startsWith('啊'), '长中文不能被切坏')
 })

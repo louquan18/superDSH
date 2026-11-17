@@ -2,7 +2,7 @@
 
 > ⚠️ 本文件是仓库内副本，**由 `docs/dsh-superagent-butler-issues.md` 同步而来**；请改那一份，再整份覆盖这里，不要直接编辑本文，否则两份会漂移。
 
-> 最后更新：2026-11-13
+> 最后更新：2026-11-17
 > 维护方式：增量维护。新问题先入 `📥 待处理`；修完只改状态、补备注，不删条目、不复用编号。
 
 ## 使用说明
@@ -72,6 +72,8 @@
 | I-35 | 计划 scope 绝对路径与匹配相对路径错位，计划内写入被误判计划外 | ✅ 已修复 | P1 |
 | I-36 | 管家回答阻塞中的提问是假成功（answer 用了只对 continued 有效的 API） | ✅ 已修复 | P1 |
 | I-37 | 审批提醒/真唤醒发给派发者而非当前活跃管家，用户看不到 | ✅ 已修复 | P0 |
+| I-38 | 沙箱提权被拆成两次审批，批准「门禁审批」不生效 | 📥 待处理 | P0 |
+| I-39 | `butler_report_status` 的数组字段易写坏 JSON，turn 直接挂 | ✅ 已修复 | P1 |
 | I-24 | Claude 的 running 是推断值 | 🚫 不修 / 已知限制 | P2 |
 | I-25 | Codex 无法区分 root / 子会话 | 🚫 不修 / 已知限制 | P2 |
 | I-26 | 外部来源只读 | 🚫 不修 / 已知限制 | P2 |
@@ -139,6 +141,62 @@
   - **D 用户可见卡片**：只有「管家会话 + 有 turn 跑过 + 注入被 pre-step 取走」三者同时成立才会出现卡片；本轮多数不满足。
   **归属**：新增本条而不是并入 I-32——I-32 是「链上缺主动方」（已做 (1)(3)），本条是**已做的那部分投错了对象**（目标选择缺陷）+ 跳过不可观测 + 唤醒文案压制开口，属于新维度。与 I-34 的「改投」相邻但不同：I-34 改投的是**离线队列**（落地时要求同 projectKey），本条要的是**实时投递**就直接选在线管家。今天两条派发 `dsp_f365569e6b514876` / `dsp_fbadf96a91aa4a08` 的 `fromButlerSessionId` 分别是 `session-caac7193…` 和 `session-caac7193…`，而 `meta.butlerSessionId = session-6385aa8d…` —— 不是同一个会话，这就是「什么都收不到」的机制。
   **必须重启 dsh web 才能验证修复**：本轮修复涉及 Host 侧投递目标与唤醒目标，属启动时组装，热改无效。重启前能验证的只有「代码与配置现状」（`/superagent doctor` 看版本）；重启后才能验证「审批出现在当前管家会话 / 唤醒确实发给在线管家 / `wake_skipped` 审计出现」。2026-11-16 记录（只读调查，未改代码）。
+
+### I-38 沙箱提权被拆成两次审批：批准「门禁审批」只放行工具，真正改沙箱模式的 escalation 仍 pending / 被误拒
+- **状态**：📥 待处理（P0；已只读定位到代码与真机证据，本轮未改）
+- **现象**：用户在一次 `mvn test` / `build.sh`（要读写 `~/.m2`）上反复遇到「管家说已允许，命令仍报 `Operation not permitted`」或 `the user rejected tool "bash"`。2026-11-16 19:48（**重启后**）的真机例子：worker `session-ff5974ab-e358-4b5b-96c9-afce2552398e` 的 `call_00_kmwxwoxaqcmjidcp0o2x1tqp`，宿主 session 日志（`~/.dsh/sessions/--Users-quanlou-Projects-baidu--/session-ff5974ab…/session.v4.jsonl.zstd`）里连续出现：
+  - `approval/asked` seq=112，reason「申请把沙箱升级到 danger-full-access（…），会绕开沙箱的文件/网络限制」；
+  - `approval/decided` seq=113，outcome `allowed-once`，19:50:47.311；
+  - **12ms 后** `approval/asked` seq=114，reason「escalate sandbox to danger-full-access: …」，**同一个 callId**，至今没有 `approval/decided`。
+  插件侧对应两条 apv：`apv_b5699802121c4a9e`（19:48:33 pending → 19:50:47 `user_approved`）与 `apv_6f8095d3d2c24519`（19:50:47.324 pending）。管家批的是第一条，返回 `{"ok":true,"message":"已允许一次"}`；再点同一条返回 `{"ok":false,"message":"approval 已是 user_approved"}`；inbox 的 `approvals` 只列 pending（`src/service.ts:4291-4295`），所以同时能看到一条「pending」。
+  今天 business-analysis 相关审批里，**17 个 callId 各有两条审批**，全部是「第一条 reason=`申请把沙箱升级到…`，第二条=`escalate sandbox to…`」，间隔 34–105ms；12 组第二条也被批（命令真跑起来），3 组第二条被拒，2 组第二条一直 pending。单类测试 11/11 绿属于 12 组之一（`session-d855f572…`：`apv_a569…` 11:31:56 批第一条、`apv_2cb4…` 11:32:29 批第二条后才执行）。
+- **根因（一句话）**：一次 `sandbox_permissions` 调用会先后发出两个 `approval/request`——插件门禁先要一次，bash 工具执行时又为真正的 sandbox 升级要一次——插件把两次都当成新审批（`holdApproval` 每次都新建 apv + blocker），而只有第二次的 `allowed-once` 才会被 `approveEscalation` 消费成更宽的执行模式；批准第一次只解除了门禁，不可能提权。
+- **证据链**：
+  1. **管家 approve 到底做了什么**：`butler_resolve`（`src/butler-tools.ts:343-366`）→ `resolveBlocker`（`src/service.ts:4034-4044`）→ `decideApproval`（`src/service.ts:2836-2866`）→ `finishApproval` + 内存 waiter `resolve('allowed-once')`（`src/service.ts:2852-2855`）。插件是宿主 `approval/request` waterfall 的 **answerer**（注册点 `src/service.ts:600-606`），**没有** 宿主「按 approvalId 决议」的 API；宿主 `ApprovalService` 只有 `request()`（`dsh-user-approval/lib/index.js:153-169`），决议就是 answerer 的返回值（`lib/index.js:197-214`）。
+  2. **宿主怎么应用提权**：`dsh-tool-bash` 在 `execute` 里读 `args.sandbox_permissions` 并调用 `approveBashEscalation`（`dsh-tool-bash/lib/index.js:655-662`）→ `approveEscalation`（`dsh-sandbox/lib/index.js:137-157`）→ 再发一次 `approval.approver.request({agent,toolName,callId,reason:'escalate sandbox to …'})`（`:143-150`）；只有 outcome=`allowed-once` 才返回请求的 mode（`:152`），随后这次 bash 调用按该 mode 执行。**没有任何字段需要插件回传**：mode 来自工具参数，批准只体现为 outcome 字符串。所以「插件没把 sandbox_permissions 回传」是伪假设。
+  3. **为什么门禁会多批一次**：`classifyTool` 看到 `args.sandbox_permissions` 就把 risk 抬成 high（`src/risk.ts:133-150`），`gate` 对 high 返回 `{kind:'ask'}`（`src/service.ts:2722-2727`），于是 pipeline 先发一次 `approval/request`（`dsh-tools/lib/pipeline.js:624-631`）。批准后工具才进入 `execute`，再由 bash 自己发第二次。两条请求 **callId 完全相同**，插件没有按 callId 去重（`answerApproval` 2732-2795 → `holdApproval` 2798-2833）。
+  4. **`pending` 与 `user_approved` 并存的确切写入点**：`holdApproval` 给第二条写 `status='pending'`（`src/service.ts:2810`，落库 `:2813`）；`finishApproval` 给第一条写 `status='user_approved'`（`:2876`，落库 `:2880`）。`syncBlockers` 按 **apv id** 各建一个卡点（`src/blockers.ts:91-113`，signature `approval:${approval.id}` 在 `:96`），`finishApproval` 只关 `relatedApprovalId` 等于第一条的卡点（`src/service.ts:2881-2884`），`resolveBlockersBy` 又只处理 open/notified（`:3163`），所以第一条的卡点 auto_resolved、第二条的卡点仍 notified，第二条审批仍 pending。`decideApproval` 的 `approval.status !== 'pending'` 判断在 `:2844`——这就是「已是 user_approved」的来源。
+  5. **为什么会出现 `the user rejected tool "bash"`**：该字符串只在 pre-execute 的 `approval/request` 返回 `rejected` 时由宿主生成（`dsh-tools/lib/pipeline.js:637-643`）。今天 `session-d855f572…` 的 `call_00_kfui2qayts4mykpplnmxz83j`（结果 17:22:06）和 `call_00_fjase15u0nmu8nlug4cbvi05`（结果 17:23:05）对应第一条 apv `apv_e578…`（17:21:26）/ `apv_ce6b…`（17:22:49）被 **显式 user_rejected**（拒绝理由「构建验证已移交…」），不是 callId/approvalId 对不上。第二条被拒时宿主给的是另一句：`the user rejected escalating this command to "danger-full-access"`（`dsh-sandbox/lib/index.js:153`，实例 `apv_1ada…` 17:24）。所以「应答没对上 callId」不成立；真正的问题是同一 callId 有两次独立审批，任一环节被拒/漏批都会让调用失败。
+  6. **为什么时好时坏、单类测试偶尔能成功**：第二条审批若也被批准，`decideApproval` 会把第二条的 waiter resolve 成 `allowed-once`，bash 才真正拿到 danger-full-access；若没人批就挂着，若被拒就报错。今天 12/17 成功、3/17 拒绝、2/17 挂起，差异只在「第二条有没有被批」，与计划、命令内容无关。测试 `test/integration/service.test.ts:570-600` 只模拟了一次 `approval/request`，没有模拟 gate ask + tool escalation 的两次请求，所以单测全绿也漏掉了。
+  7. **为什么重启后仍复现、且 recovered 卡永远批不动**：`approvalWaiters` 是内存 Map（`src/service.ts:150`，写入 `:2818`）；重启后 `init()` 把 pending 审批标 `recovered=true`（`src/service.ts:4623-4628`），但没有 waiter。此时 `decideApproval` 走「no waiter」分支，只给 worker 发一句「请重试该操作」（`:2856-2863`），却仍把审批标成 `user_approved` 并关掉卡点——**假成功**；宿主那条 approval 请求随进程消失，不可能被回溯授权。证据：`apv_f8cdac1f41764709` / `apv_6f3da49332c449af` 均 `recovered:true` 且仍 pending；重启后新产生的 `apv_b569…` 依旧成对出现，说明不是脏状态，是确定性重复。`meta.startedAt=1794829564104`（19:46:04）、`codeVersion=v0.4.5`。
+- **已排除的假设**：①「重启能修」——19:46 重启后 19:48 仍复现；②「旧代码」——meta 是 v0.4.5 / HEAD `8c8c130`；③「宿主没收到 sandbox_permissions」——宿主第二次 `approval/asked` 的 reason 就是 `escalate sandbox to danger-full-access`，参数在；④「审批应答 callId 对不上」——同一 callId 的两条 `approval/asked` 相隔 12–105ms，宿主按自己的 request id 配对，没有丢应答；⑤「只是 UI 看不见」——插件侧确实写入了两条 apv，第一条已 user_approved，第二条 pending，是真实的两次请求。
+- **修复方法**（本轮不实施，按优先级）：
+  1. **同一 callId 复用已批准结果（最小改动，推荐）**：`src/service.ts` 的 `answerApproval` 在 `holdApproval` 之前判断：若 `request.reason` 以 `escalate sandbox to` 开头，且 `store.listApprovals()` 里存在同 `sessionId`+`callId`、`status==='user_approved'`、`decidedAt` 在 10 分钟内的记录 → 直接 `return 'allowed-once'`，写审计 `approval_escalation_reuse`，不再新建 apv/blocker。语义正确：用户批的就是这条调用的 `sandbox_permissions`。
+  2. **或去掉门禁的重复 ask**：`src/risk.ts:143-149` 不再因 `sandbox_permissions` 单独抬 high，让 bash 工具自己的 escalation 成为唯一审批；但必须同时在 `answerApproval`/`classifyTool` 里保证 escalation 请求**永不自动放行**（不能落进 `src/service.ts:2758-2761` 的 low-risk auto 分支），否则会静默授予 danger-full-access。
+  3. **按 callId 合并 pending**：`holdApproval` 若发现同 `sessionId`+`callId` 已有 pending apv，应复用同一条记录（`approvalWaiters` 改成 `Map<approvalId, Set<waiter>>` 或让两个 waiter 都挂到同一 apv），一次决定 resolve 所有 waiter；`finishApproval` 关闭 blocker 时同时按 `relatedCallId` 关（`:2881-2884`），避免第二条卡点残留。另外 `resolveBlocker`（`:4034-4044`）只按 `blockerId` 找 apv，不校验该 apv 是否仍是该 session 当前存活的请求；旧卡重复点会批到旧请求（或落到 no-waiter 假成功），建议按 `sessionId+callId` 找 live apv，找不到就返回「该审批已过期，请让 worker 重试」。
+  4. **recovered 审批不再假成功**：`ApprovalStatus` 增加 `expired`（`src/types.ts:66-72`）；启动恢复时把 pending 标 `expired` 并把卡点改成「重启导致审批失效，请让 worker 重试」；`decideApproval` 无 waiter 时返回 `{ok:false, reason:'approval_expired', …}`，不再写 `user_approved`、不再关卡点；可另给 `retry` 动作发「请重试」消息。`unavailable` 已在枚举里但全仓未用（`src/types.ts:72`），不要拿它冒充已批。
+  5. **补测试**：集成测试里对同一 callId 连续触发两次 `approval/request`（先 gate ask，再 escalation ask），断言只产生一条 apv、批一次后两次都拿到 `allowed-once`；再加「重启后 pending → 批准返回 expired、不产生 user_approved」用例。
+- **备注**：与 I-30/I-32/I-37 同属审批链，但问的是**执行语义**：I-30 是可见性/分层，I-32 是主动方，I-37 是投递对象，本条是「批准到底批到了哪一次请求」。与 I-36 的「假成功」同型（都忽略了宿主请求是内存态），但机制不同：I-36 是 question 通道，本条是 approval 通道的双请求。2026-11-16 只读调查（读 `~/.dsh/storages/superagent/**`、宿主 checkout、插件 src），未改代码。优先级 P0：用户明确批准后仍被拒/挂起，会诱导反复重试和误拒；recovered 卡则会长期挂着，批准也只是假成功。
+
+### I-39 `butler_report_status` 的四个数组字段逼模型写嵌套 JSON，写坏一次就整轮 turn 直接 error
+- **状态**：✅ 已修复（P1；2026-11-17）
+- **现象**：`done` / `next` / `blockers` / `decisions` 都是 `STRING_ARRAY`（`src/tools.ts:37-40`，`src/worker-tools.ts:22-25`）。模型经常把中文直接写在数组里（不加引号）或写成 `done: 已完成…`，宿主在解析 tool call 参数时直接报 `Tool call "butler_report_status": Unexpected token '已', ... is not valid JSON`，turn 以 `reason.kind=error` 结束，工具根本没执行。今天可核 3 个会话各 1 次：`session-377c0892…`（11:50:22，seq 18）、`session-9e13605f…`（19:23:08，seq 18）、`session-ff5974ab…`（19:47:32，seq 63）；管家在 ff59 的回复里自己写了「这是今天第 4 次同类问题」（session 日志 user/message seq 66），第 4 次未在 superagent 审计/本机 session 扫描里留下同样的 turn/end 记录。superagent 审计里也能看到 3 条 blocker note 带这段错误原文。
+- **根因（一句话）**：四个字段要求嵌套数组，模型在长中文列表里最容易漏引号；坏 JSON 在进入 `execute` 之前就被宿主拒绝，插件侧 `parseReportStatus`（`src/status.ts:268-288`）没有任何兜底机会。
+- **修复方法**：
+  1. **接受纯字符串（推荐）**：把四个字段的 schema 改成 `anyOf: [{type:'string'}, {type:'array', items:{type:'string'}}]`（新增 `STRING_OR_ARRAY`，替换 `src/worker-tools.ts:22-25` 的 `STRING_ARRAY`）。`parseReportStatus` 的 `strings()`（`src/status.ts:271-277`）对字符串按换行 / `；` / `;` / 有序列表拆分，trim、去空、仍截断到 20 条；数组路径保持原样。这样「合法 JSON 但写成字符串」能自动纠正。
+  2. **工具说明里给最小示例**：明确「必须是合法 JSON；四个字段可传字符串（一行一条）或字符串数组；元素必须用双引号」，并给一个 3 行示例。模型侧的第一大死因是 `done` 里直接写中文。
+  3. **降低生成难度**：若不想维护双类型，可直接把四个字段改成单个 `string`（一行一条），彻底去掉嵌套数组；数组作为兼容分支保留。二者都比现在安全。
+  4. **真正的坏 JSON 只能宿主侧兜底**：`Unexpected token` 是参数 JSON 语法错误，插件收不到参数，无法在插件里 repair；建议上游在 agent-loop 的 tool-call 解析处做「一次修复重试」或把错误作为可重试的 tool error 返回，而不是直接结束 turn。插件侧能做的是 (1)(2)(3) 降低概率。
+  5. **测试**：`test/unit/status.test.ts` 加「字符串/换行/分号/数组/混合」用例；`test/unit/tools.test.ts` 或 schema 用例断言四字段接受 string。
+- **备注**：同一类问题不只 report_status——`session-13b291a3…` 的 `butler_submit_plan` 也因长 plan 字符串里的 JSON 语法错误挂过 turn（2026-11-13 16:51，`Expected ',' or '}' after property value`）。共同点是「长自由文本塞进 tool args」；本条先按用户点名的 report_status 记。优先级 P1：turn 直接失败、上下文丢一次，但重试可恢复。2026-11-16 记录。
+
+
+**修复方法（已实现，2026-11-17）**
+
+- **入参形状拍平 + 宽容**：四个列表字段的 schema 从 `STRING_ARRAY` 换成 `STRING_OR_ARRAY`（`src/tools.ts`，`anyOf: [{type:'string'}, {type:'array', items:{type:'string'}}]`）；**除 `goal` 外全部可选**，缺省即空数组。字符串形式是推荐写法（一行一条），数组形式原样保留，老调用不受影响；工具名 `butler_report_status` 未改动。
+- **归一化落点**：`parseReportStatus()`（`src/status.ts`）→ `toItems()`：字符串按**换行 / 中文分号「；」/ 英文分号「;」**拆分，去掉列表前缀（`-` / `*` / `1.` / `1)` / `1、`）、`trim`、去空；仍截断 **20 条 × 500 字**。**故意不按中文逗号、顿号拆**——「1) 定位，2) 找截断点」「A、B 都要改」拆开会把一句话切碎。数组路径逐项 `trim` 去空。
+- **落盘 / 快照仍是数组（兼容性硬要求）**：`noteReport()` 写进 `runtime.softStatus` 和 `store.putSession(managed.softStatus)` 的都是 `parseReportStatus()` 的返回值，`SoftStatus` 类型仍是 `string[]`；快照 `snapshot().sessions[].softStatus` 透传同一个对象。集成用例同时断言 store 与 snapshot 两处的 `done` 都是数组，客户端读到的形状没变。
+- **工具说明加「照抄就能用」示例**：description 里给出 `{"goal":"…","done":"…；…","next":"…；…","decisions":[]}`（字符串形式，最省事），并写明「数组的每个元素都必须带双引号」，示例本身由单测 `JSON.parse` 校验。
+- **宿主侧不可修（如实）**：`Unexpected token` 是 **tool-call 参数 JSON 语法错误**，宿主在解析阶段就失败，插件的 `execute` 根本不会被调用，**插件侧无法兜底**；本轮只把「必须写嵌套数组」降成「写一句字符串」，降低写坏概率。真正的兜底要上游在 agent-loop 的解析处做修复重试，或把解析错误作为可重试的 tool error 返回，而不是直接结束 turn。
+- **同源风险评估（本轮不改，避免扩散）**：`butler_submit_plan` 的 `plan` 是长字符串、`scope.items[].paths/commands` 是嵌套数组，同样可能写坏（2026-11-13 真机挂过），但它是低频工具（每任务一次）且嵌套是刚需；`butler_dispatch` 的 `decision` 是对象，模型写坏概率低于长中文列表。建议后续单独观察。
+
+**验证方式（2026-11-17）**
+
+- 单测 `test/unit/status.test.ts`：纯字符串 / 换行 / 中文分号 / 英文分号 / 数组 / 混合 / 空与缺字段 / 中文逗号顿号不被切开 / 中文长文本逐条截断。
+- 单测 `test/unit/tools.test.ts`：四字段 schema 为 `anyOf`、只有 `goal` 必填、工具名未变、说明里的示例可 `JSON.parse` 且用字符串形式。
+- 集成 `test/integration/service.test.ts`：「字符串入参 → store 与 snapshot 里的 `done` 都是数组」。
+- **反向验证**：① `toItems()` 退回只接受数组 → 3 条用例红；② schema 退回 `STRING_ARRAY` → schema 用例红。均单行改回、`git diff` 无残留。
+- **需重启 dsh web 后生效**（Host 侧工具 schema 与解析在启动时组装，热改无效）。
 
 > 待新增：发现即记，不要攒着。按上面的四字段模板追加到本节末尾，编号取当前最大 +1，并同步快速索引。
 
@@ -621,3 +679,5 @@
 | 2026-11-16 | I-37 实现：提醒/唤醒目标改为「在线优先」（派发者→活跃管家→任一在线）+ 改投审计 notify_redirect；唤醒 prompt 强制开口；新增 wake_silent 检测（进程内）。条目数不变 |
 | 2026-11-16 | I-37 补充：改投与 I-34 的「同 projectKey」约束合并（同项目优先、跨项目标记 crossProject）；审计三要素结构化（fromButlerId/toButlerId/redirectReason/crossProject）；说明 wake_silent 的信号来源与限制。条目数不变 |
 | 2026-11-16 | I-37 2A：`wakeWatch` 落盘到 `meta.wakeWatch` + `init()` 对账补记；结算改为「先审计后清记录」+ 补记幂等，覆盖 turn/end 中途重启；修掉「重启会漏记」的已知限制；补顺序护栏用例；附「重启发生在哪一刻」覆盖表与三条反向验证。条目数不变 |
+| 2026-11-17 | 修 I-39：`butler_report_status` 四个列表字段改「字符串或字符串数组」，插件内部统一归一化成数组；工具说明补照抄示例与引号硬要求；标注宿主侧 JSON 解析失败不可兜底（只降概率）。清单仍 38 条 |
+| 2026-11-16 | 新增 I-38（沙箱提权被拆成两次审批：门禁审批 + 工具内 escalation 同 callId 各一条，批第一条不生效；附 17 组双审批实测、宿主 `approval/asked` seq=112/114 证据、recovered 审批无法回溯授权）与 I-39（`butler_report_status` 四个数组字段易写坏 JSON，今天 3 个会话可核、管家记为第 4 次；建议接受字符串并归一）。清单 36 → 38 条，最大编号 I-39 |

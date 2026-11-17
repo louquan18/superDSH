@@ -3453,3 +3453,33 @@ test('I-37 2A：turn/end 先写审计、再清落盘记录（结算中途重启�
   await waitFor(() => store.listWakeWatch().length === 0)
   assert.equal(store.listWakeWatch().length, 0, '审计写完之后才清记录')
 })
+
+// ---------------------------------------------------------------- I-39：软状态入参容错
+
+test('I-39：字符串入参归一化成数组落盘，快照里仍是数组', async () => {
+  const { harness, cwd } = await boot()
+  const worker = harness.addAgent('worker-i39', cwd)
+  await harness.service.listSessions(true)
+
+  const result = await harness.service.noteReport(worker, {
+    goal: '修复 I-39',
+    done: '读完清单；定位到 parseReportStatus\n改 schema',
+    next: '加测试；跑 verify',
+    blockers: '',
+    decisions: [],
+  })
+  assert.equal(result.ok, true)
+
+  const stored = harness.service.store.getSession('worker-i39')!.softStatus!
+  assert.ok(Array.isArray(stored.done), '落盘必须是数组，不能把字符串写进去')
+  assert.deepEqual(stored.done, ['读完清单', '定位到 parseReportStatus', '改 schema'])
+  assert.deepEqual(stored.next, ['加测试', '跑 verify'])
+  assert.deepEqual(stored.blockers, [])
+  assert.deepEqual(stored.decisions, [])
+
+  const snapshot = await harness.service.snapshot()
+  const view: any = snapshot.sessions.find((item) => item.sessionId === 'worker-i39')
+  assert.ok(view, '快照里要有这个会话')
+  assert.ok(Array.isArray(view.softStatus.done), '客户端读到的形状必须仍是数组')
+  assert.deepEqual(view.softStatus.done, stored.done)
+})

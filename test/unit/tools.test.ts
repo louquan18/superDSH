@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { defineTool } from '../../src/tools.js'
+import { createWorkerTools } from '../../src/worker-tools.js'
 import { isLosslessJson, findLossyPath } from '../lossless.js'
 
 test('defineTool strips undefined from tool results', async () => {
@@ -29,4 +30,30 @@ test('defineTool keeps arrays dense and undefined-free', async () => {
   const value = await tool.execute({}, {})
   assert.equal(findLossyPath(value), null)
   assert.deepEqual(value, { items: [{ b: 1 }, null] })
+})
+
+test('I-39 butler_report_status 的四个列表字段接受字符串或字符串数组', () => {
+  const tools = createWorkerTools({} as any, { id: 'agent-1' })
+  const params = tools.reportStatus.parameters
+
+  for (const field of ['done', 'next', 'blockers', 'decisions']) {
+    assert.deepEqual(
+      params.properties[field].anyOf,
+      [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+      `${field} 必须同时接受字符串和数组`,
+    )
+  }
+  assert.deepEqual(params.required, ['goal'], '除 goal 外都应是可选')
+  assert.equal(params.additionalProperties, false)
+  assert.equal(tools.reportStatus.name, 'butler_report_status', '工具名不能改（别的会话在跑）')
+
+  // 说明里要有一条「照抄就能用」的示例，且示例本身必须是合法 JSON
+  const description = String(tools.reportStatus.description)
+  assert.match(description, /double quotes/, '要写明数组元素必须带双引号')
+  const example = description.split('\n').find((line: string) => line.trim().startsWith('{"goal"'))
+  assert.ok(example, '说明里必须有示例')
+  const parsed = JSON.parse(example!)
+  assert.equal(typeof parsed.goal, 'string')
+  assert.equal(typeof parsed.done, 'string', '示例优先用字符串形式（最不容易写坏）')
+  assert.ok(!JSON.stringify(parsed).includes('undefined'))
 })

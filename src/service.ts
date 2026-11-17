@@ -885,7 +885,7 @@ export class SuperagentService {
     const sessionId = String(agent.id)
     const runtime = this.runtimes.get(sessionId) ?? (await this.ensureRuntime(sessionId))
     const soft = parseReportStatus(args, now())
-    if (!soft) return { ok: false, error: 'report_status 需要 goal/done/next 等字段' }
+    if (!soft) return { ok: false, error: 'report_status 至少要有 goal（done/next 可传字符串或字符串数组）' }
     runtime.softStatus = soft
     const managed: ManagedSession = this.store.getSession(sessionId) ?? {
       sessionId,

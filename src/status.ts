@@ -265,23 +265,44 @@ export function foldSession(
   return runtime
 }
 
+/**
+ * 软状态里一行一条的文本 → 数组（I-39）。
+ *
+ * 模型经常把中文直接写成裸字符串（`done: "读完清单；定位到 X"`），只要这一整个值
+ * 是带引号的合法字符串，JSON 就还是合法的；这里把它按「换行 / 中文分号 / 英文分号」
+ * 拆回数组，别让它因为形状不对就丢掉整份上报。故意**不按中文逗号、顿号拆**：
+ * 「1) 定位，2) 找截断点」「A、B 都改」这种拆开会把一句话切碎。
+ */
+function splitListText(value: string): string[] {
+  return value
+    .split(/\r?\n|；|;/)
+    .map((item) => item.replace(/^\s*(?:[-*•]+|\d+[.)、])\s*/, '').trim())
+    .filter((item) => item.length > 0)
+}
+
+/** 软状态字段归一化：字符串按行/分号拆，数组逐项 trim 去空；两种形状都截断到 20 条 × 500 字。 */
+function toItems(value: any): string[] {
+  const list = typeof value === 'string' ? splitListText(value) : Array.isArray(value) ? value : []
+  return list
+    .filter((item) => typeof item === 'string')
+    .map((item) => String(item).trim())
+    .filter((item) => item.length > 0)
+    .map((item) => truncate(item, 500))
+    .slice(0, 20)
+}
+
 export function parseReportStatus(args: any, at = Date.now()): SoftStatus | undefined {
   if (!args || typeof args !== 'object') return undefined
   const goal = typeof args.goal === 'string' ? truncate(args.goal, 1000) : ''
-  const strings = (value: any): string[] =>
-    Array.isArray(value)
-      ? value
-          .filter((item) => typeof item === 'string')
-          .map((item) => truncate(item, 500))
-          .slice(0, 20)
-      : []
-  if (!goal && !Array.isArray(args.done) && !Array.isArray(args.next)) return undefined
+  const done = toItems(args.done)
+  const next = toItems(args.next)
+  if (!goal && done.length === 0 && next.length === 0) return undefined
   return {
     goal,
-    done: strings(args.done),
-    next: strings(args.next),
-    blockers: strings(args.blockers),
-    decisions: strings(args.decisions),
+    done,
+    next,
+    blockers: toItems(args.blockers),
+    decisions: toItems(args.decisions),
     reportedAt: at,
     source: 'tool',
   }
