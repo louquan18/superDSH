@@ -96,7 +96,7 @@ test('questionOptionLabels 从 evidence 取候选标签，去重并限 6 个', (
       ],
     },
   })
-  assert.deepEqual(questionOptionLabels(blocker), ['方案 A', '方案 B', '方案 C'])
+  assert.deepEqual(questionOptionLabels(blocker), ['方案 A', '方案 B', '方案 C', '其他'])
 
   const many = makeBlocker({
     kind: 'question',
@@ -104,6 +104,7 @@ test('questionOptionLabels 从 evidence 取候选标签，去重并限 6 个', (
       questions: [{ id: 'q', question: '?', options: Array.from({ length: 9 }, (_, index) => ({ label: `选项 ${index}` })) }],
     },
   })
+  assert.deepEqual(questionOptionLabels(many)?.slice(-1), ['其他'])
   assert.equal(questionOptionLabels(many)?.length, 6)
 })
 

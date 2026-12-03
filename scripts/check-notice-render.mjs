@@ -1,14 +1,13 @@
 #!/usr/bin/env node
 /**
- * 提醒卡片 / 待处理条 / 只读面板的渲染自检（不需要浏览器）。
+ * 提醒卡片 / 只读面板的渲染自检（不需要浏览器）。
  *
  * `lib/client/index.js` 是纯脚本，React 从平台模块表取。这里给一个最小假 React，
  * 把 `apply()` 注册的组件**真的调用一遍**，序列化成文本后断言：
  * 1. 有按钮的提醒 → 渲染出按钮文案，未处理时可点；
  * 2. 已处理的卡点 → 显示「✓」且不再渲染动作按钮；
- * 3. 待处理条只在管家会话出现，数据来自 snapshot.blockerNotices；
- * 4. 面板是 概览/日志/明细，且面板树里没有任何改变状态的按钮文案；
- * 5. 全流程不抛异常。
+ * 3. 面板是 概览/日志/明细，且面板树里没有任何改变状态的按钮文案；
+ * 4. 全流程不抛异常。
  */
 import { readFileSync } from 'node:fs'
 import { createContext, runInContext } from 'node:vm'
@@ -308,12 +307,76 @@ const bySlot = (name) => {
 const nodeSlot = bySlot('conversation.chat.node').find(
   (item) => item.definition.key === 'superagent-notice',
 )
-const dockSlot = bySlot('conversation.input.dock')[0]
 const panelSlot = bySlot('main')[0]
+assert.equal(
+  slots.some((item) => item.definition.name === 'conversation.input.dock'),
+  false,
+  'conversation.input.dock is not registered',
+)
 
 // 生产里 `inject` 面给的是插件自己创建的 store；这里换成测试用的假 store，
 // 键名和形状与生产一致（store.get() / store.subscribe / store.refresh）。
 const props = (extra = {}) => ({ store, api, nav, ...extra })
+
+const workersSlot = bySlot('conversation.session.header.actions').find(item => item.definition.id === 'superagent-workers')
+const opened = []
+const workerProps = {
+  ...workersSlot.definition.inject(),
+  store,
+  nav: { openSession: id => opened.push(id) },
+  sessionId: 'session-butler',
+}
+assert.equal(workersSlot.component(workerProps), null)
+snapshot.activeWorkers = [
+  { butlerSessionId: 'session-butler', sessionId: 'session-demo', task: '检查构建' },
+  { butlerSessionId: 'session-other', sessionId: 'foreign', task: '另一项任务' },
+]
+const picker = workersSlot.component(workerProps)
+assert.equal(picker.type, 'select')
+assert.equal(render(picker), 'Worker · 0/1 运行中demo worker · 等审批 · 检查构建')
+snapshot.sessions[0].hardStatus = 'running'
+assert.match(render(workersSlot.component(workerProps)), /Worker · 1\/1 运行中/)
+snapshot.sessions[0].hardStatus = 'awaiting_approval'
+picker.props.onChange({ currentTarget: { value: 'session-demo' } })
+assert.deepEqual(opened, ['session-demo'])
+assert.equal(workersSlot.component({ ...workerProps, sessionId: 'session-demo' }), null)
+snapshot.activeWorkers = []
+assert.equal(workersSlot.component(workerProps), null)
+
+const definition = definitions.find((item) => item.kind === 'superagent-notice')
+const wakeId = 'superagent-butler:wake:3d654e0a-3284-4579-997d-7404d849d831'
+const message = (source) => ({
+  type: 'user/message', surfaceOp: 'append', seq: 12, time: NOW,
+  data: { id: 'm1', source, content: [{ type: 'text', text: '【管家·自动唤醒】' }] },
+})
+function project(source) {
+  const event = message(source)
+  const match = definition.match(event)
+  assert.equal(match?.exclusive, true)
+  const start = { event, location: { kind: 'unresolved' } }
+  const state = definition.start({}, start)
+  return definition.buildViewNode({ id: match.id, key: 'notice/m1', start, state })
+}
+for (const source of [{ kind: 'user' }, { kind: 'user', rpcId: 'normal-id' }, { kind: 'user-approval' }, { kind: 'subagent-settled' }]) {
+  assert.equal(definition.match(message(source)), null, `${source.kind} keeps its host renderer`)
+}
+const wake = { kind: 'user', rpcId: wakeId }
+assert.equal(project(wake), null, 'internal wake has no chat node')
+assert.equal(definition.match({ ...message(wake), type: 'assistant/message' }), null)
+assert.equal(definition.match({ ...message(wake), surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 } }), null)
+const noticeSource = (notice) => ({ kind: 'superagent-notice', form: 'notice', notice })
+const progress = { ...openNotice, kind: 'progress', category: 'dispatch', title: 'demo worker：阶段结束', actions: [] }
+const summary = noticeSource({ kind: 'summary', category: 'restart', title: '离线汇总' })
+assert.equal(project(noticeSource(progress)), null, 'older progress with no modelOnly flag stays quiet')
+assert.equal(project({ ...noticeSource(progress), modelOnly: true }), null)
+assert.equal(project(summary), null, 'replayed offline summary has no chat node')
+assert.match(render(nodeSlot.component(props({ node: project(noticeSource(openNotice)) }))), /允许一次/)
+const result = { ...progress, title: 'demo worker：任务完成' }
+assert.match(render(nodeSlot.component(props({ node: project({ ...noticeSource(result), modelOnly: true }) }))), /任务完成/)
+const recovered = project({ ...summary, modelOnly: true, dispatchNotices: [progress, result] })
+const recoveredText = render(nodeSlot.component(props({ node: recovered })))
+assert.match(recoveredText, /任务完成/)
+assert.doesNotMatch(recoveredText, /阶段结束|离线汇总/)
 
 // 1) 未处理的提醒：有按钮，能点，点了会打 blocker_action
 const openRow = render(
@@ -338,14 +401,7 @@ assert.match(settledRow, /✓/, 'a settled notice shows the check mark')
 assert.match(settledRow, /已忽略/, 'a settled notice explains the resolution')
 assert.doesNotMatch(settledRow, /批准/, 'a settled notice renders no action button')
 
-// 3) 待处理条：只在管家会话出现
-const dockInButler = render(dockSlot.component(props({ sessionId: 'session-butler' })))
-assert.match(dockInButler, /管家待处理 1 条/, 'dock lists pending items')
-assert.match(dockInButler, /允许一次/, 'dock reuses the same card')
-const dockInWorker = dockSlot.component(props({ sessionId: 'session-demo' }))
-assert.equal(dockInWorker, null, 'dock renders nothing outside the butler session')
-
-// 4) 面板：概览 / 日志 / 明细，全只读
+// 3) 面板：概览 / 日志 / 明细，全只读
 const panel = render(panelSlot.component(props()))
 assert.match(panel, /SuperAgent 管家/)
 assert.match(panel, /概览/)
@@ -385,10 +441,10 @@ assert.ok(
   'panel still offers the open-butler button',
 )
 
-// 5) 渲染阶段不产生任何动作请求
+// 4) 渲染阶段不产生任何动作请求
 assert.deepEqual(calls, [], 'rendering must not call the action API')
 
-// 6) 真的点一下「允许一次」：必须发出 blocker_action/approve
+// 5) 真的点一下「允许一次」：必须发出 blocker_action/approve
 const rowForClick = nodeSlot.component(
   props({ node: { data: { source: { notice: openNotice } } } }),
 )
@@ -403,7 +459,7 @@ assert.equal(calls[0].action, 'blocker_action')
 assert.equal(calls[0].payload.blockerId, 'bl_open')
 assert.equal(calls[0].payload.action, 'approve')
 
-// 7) 已处理的卡片点不动：没有动作按钮可点
+// 6) 已处理的卡片点不动：没有动作按钮可点
 const settledButtons = collectButtonNodes(
   nodeSlot.component(props({ node: { data: { source: { notice: settledNotice } } } })),
 )

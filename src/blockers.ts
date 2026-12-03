@@ -114,6 +114,30 @@ export function detectBlockers(ctx: BlockerContext): DetectedBlocker[] {
     })
   }
 
+  // 另一个宿主 answerer 先认领时，本插件没有 waiter，但 worker 日志仍有 asked/decided。
+  if (ctx.currentDispatch && ctx.live.running) {
+    const held = (ctx.pendingApprovals ?? []).filter((approval) => !approval.requestSessionId)
+    for (const ask of ctx.runtime.approvals.values()) {
+      const index = held.findIndex((approval) =>
+        approval.callId === ask.callId && approval.toolName === ask.toolName &&
+        (ask.callId !== undefined || approval.reason === ask.reason),
+      )
+      if (index >= 0) {
+        held.splice(index, 1)
+        continue
+      }
+      out.push({
+        kind: 'approval',
+        severity: 'critical',
+        signature: `host-approval:${ask.id}`,
+        summary: `${ctx.sessionTitle} 在等宿主审批：${ask.toolName}`,
+        neededAction: '打开 worker 会话，在宿主审批框选择允许或拒绝',
+        evidence: { hostApprovalId: ask.id, toolName: ask.toolName, argsSummary: ask.reason },
+        relatedCallId: ask.callId,
+      })
+    }
+  }
+
   for (const question of ctx.runtime.questions.values()) {
     out.push({
       kind: 'question',
@@ -390,7 +414,10 @@ export function questionOptionLabels(blocker: Blocker): string[] | undefined {
       if (label && !labels.includes(label)) labels.push(label)
     }
   }
-  return labels.length > 0 ? labels.slice(0, 6) : undefined
+  if (labels.length === 0) return undefined
+  const limited = labels.filter((label) => label !== '其他').slice(0, 5)
+  limited.push('其他')
+  return limited
 }
 
 /**
@@ -406,6 +433,9 @@ export function noticeActionsFor(
   const actions: ButlerNoticeAction[] = []
   switch (blocker.kind) {
     case 'approval':
+      if (blocker.evidence?.hostApprovalId) {
+        return [{ verb: 'open_session', label: '打开 worker 审批', style: 'primary' }]
+      }
       actions.push({ verb: 'approve', label: '允许一次', style: 'primary' })
       actions.push({ verb: 'reject', label: '拒绝', style: 'danger' })
       break

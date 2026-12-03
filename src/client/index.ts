@@ -8,9 +8,9 @@
  * - `sidebar.panellist` + `main`：管家的整页**只读**面板（概览 / 日志 / 明细）
  * - `sidebar.session.row.leading`：原生 session 行上的卡点徽标 / 管家派发标记
  * - `sidebar.session.row.hover`：原生行 hover 卡里的软状态摘要
+ * - `conversation.session.header.actions`：当前管家派出的 worker 列表
  * - `conversation.chat.node`（key `superagent-notice`）：把带 `superagent-notice` source 的
  *   注入消息渲染成一张可点按钮的卡片——所有需要拍板的操作都在这里，不在面板里
- * - `conversation.input.dock`：管家会话输入框上方的「待处理」条（管家 idle 时的兜底入口）
  *
  * 同时向 `uiConversation.events` 注册一个 Definition，用 `exclusive: true` 抢注这些消息，
  * 否则 dsh 会把它们当普通注入上下文渲染（不带按钮）。
@@ -83,6 +83,7 @@
 .sab-dot[data-tone=info]{background:var(--dsw-alias-brand-primary)}
 .sab-badge{display:inline-flex;align-items:center;gap:4px;font-size:10px;line-height:1;border-radius:999px;padding:2px 5px;border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);margin-right:4px}
 .sab-hover{display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--dsw-alias-label-secondary)}
+.sab-worker-picker{width:13em;max-width:100%;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-1);border:1px solid var(--dsw-alias-border-l2);border-radius:6px;padding:3px 5px;font:inherit;font-size:12px;cursor:pointer}
 .sab-notice-row{display:flex;justify-content:flex-start;padding:2px 0;min-width:0}
 .sab-notice{border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1);padding:10px 12px;display:flex;flex-direction:column;gap:6px;min-width:0;max-width:min(calc(var(--dsh-chat-content-width,748px) * .92), 96%)}
 .sab-notice[data-sev=critical]{border-color:var(--dsw-alias-state-error-primary)}
@@ -94,9 +95,6 @@
 .sab-notice-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:2px}
 .sab-notice-status{font-size:12px;color:var(--dsw-alias-state-success-primary)}
 .sab-notice-hint{font-size:12px;color:var(--dsw-alias-label-tertiary)}
-.sab-dock{border:1px solid var(--dsw-alias-border-l1);border-left:3px solid var(--dsw-alias-brand-primary);border-radius:8px;background:var(--dsw-alias-bg-layer-1);padding:8px 10px;margin:0 0 8px;display:flex;flex-direction:column;gap:6px;max-height:60vh}
-.sab-dock-head{display:flex;gap:8px;align-items:center;font-size:12px;color:var(--dsw-alias-label-secondary);cursor:pointer;background:transparent;border:none;padding:0;font-family:inherit;text-align:left;width:100%}
-.sab-dock-list{display:flex;flex-direction:column;gap:8px;overflow:auto;min-height:0}
 .sab-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin:0 0 16px}
 .sab-stat{border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-layer-1);padding:10px 12px;display:flex;flex-direction:column;gap:2px}
 .sab-stat-value{font-size:20px;font-weight:600;line-height:1.15}
@@ -1295,6 +1293,35 @@
     )
   }
 
+  function SessionWorkers({ store, sessionId, nav }: any) {
+    const { snapshot } = useStore(store)
+    const workers = snapshot?.activeWorkers?.filter((worker: any) => worker.butlerSessionId === sessionId)
+    if (!workers?.length) return null
+    const sessions = new Map<string, any>((snapshot.sessions ?? []).map((s: any) => [s.sessionId, s]))
+    const running = workers.filter((worker: any) => sessions.get(worker.sessionId)?.hardStatus === 'running').length
+    return h(
+      'select',
+      {
+        value: '',
+        className: 'sab-worker-picker',
+        'aria-label': `本会话共 ${workers.length} 个 worker，${running} 个运行中`,
+        onChange: (event: any) => nav.openSession(event.currentTarget.value),
+      },
+      h('option', { disabled: true, value: '' }, `Worker · ${running}/${workers.length} 运行中`),
+      ...workers.map((worker: any) => {
+        const session = sessions.get(worker.sessionId)
+        const status = session ? STATUS_LABEL[session.hardStatus] ?? '未知' : '会话不可用'
+        const blockers = (session?.openBlockerKinds ?? []).map((kind: string) => KIND_LABEL[kind] ?? kind)
+        const summary = [...new Set([status, ...blockers])].join('、')
+        return h(
+          'option',
+          { key: worker.sessionId, value: worker.sessionId, disabled: !session || (session.source ?? 'dsh') !== 'dsh' },
+          [session?.title || worker.title || worker.sessionId, summary, worker.task].filter(Boolean).join(' · '),
+        )
+      }),
+    )
+  }
+
   function SessionBadge(props: any) {
     const { store, api } = props
     const state = useStore(store)
@@ -1547,7 +1574,14 @@
               h(Button, {
                 key: label,
                 disabled: Boolean(busy),
-                onClick: () => void act({ verb: 'answer', requiresText: false }, label),
+                onClick: () => {
+                  if (label === '其他') {
+                    setText('')
+                    setError(null)
+                    return
+                  }
+                  void act({ verb: 'answer', requiresText: false }, label)
+                },
                 children: label,
               }),
             ),
@@ -1592,73 +1626,42 @@
     )
   }
 
-  /** 抢注后的消息行：整行由我们渲染，不再是用户气泡。 */
+  // 旧 progress 协议用 dispatch 同时表示阶段进度和结果，结果标题由插件生成。
+  function isDispatchResult(notice: any): boolean {
+    if (notice?.kind !== 'progress' || notice.category !== 'dispatch' || !notice.sessionTitle) return false
+    return (
+      notice.title === `${notice.sessionTitle}：任务完成` ||
+      notice.title === `${notice.sessionTitle}：任务失败` ||
+      notice.title === `${notice.sessionTitle}：提交了方案（不需要审查）`
+    )
+  }
+
+  function chatNotices(source: any): any[] {
+    const notice = source?.notice
+    if (!notice) return []
+    if (notice.kind === 'summary' && notice.category === 'restart') {
+      return Array.isArray(source.dispatchNotices) ? source.dispatchNotices.filter(isDispatchResult) : []
+    }
+    if (notice.kind === 'progress') return isDispatchResult(notice) ? [notice] : []
+    return source.modelOnly ? [] : [notice]
+  }
+
   function NoticeRow(props: any) {
     const { node, store, api, nav } = props
     const state = useStore(store)
-    const source = node?.data?.source
-    const notice = source?.notice
-    if (!notice) return null
-    // 进度类注入带 modelOnly：只给模型看，面板已经有实时载体，不再渲一次（幂等要求）
-    if (source?.modelOnly === true) return null
+    const notices = chatNotices(node?.data?.source)
+    if (!notices.length) return null
     return h(
       'div',
       { className: 'sab-notice-row' },
-      h(NoticeCard, {
+      ...notices.map((notice) => h(NoticeCard, {
+        key: notice.id,
         notice,
         snapshot: state.snapshot,
         api,
         store,
         onJump: (id: string) => nav.openSession(id),
-      }),
-    )
-  }
-
-  /**
-   * 输入框上方的「待处理」条：管家 idle 时 inject 还没落日志，靠它在对话里兜底。
-   * 只出现在管家会话。
-   */
-  function NoticeDock(props: any) {
-    const { store, api, nav, sessionId } = props
-    const state = useStore(store)
-    const [open, setOpen] = React.useState(false)
-    const snapshot = state.snapshot
-    const butlerId = snapshot?.butler?.sessionId
-    if (!butlerId || String(sessionId) !== String(butlerId)) return null
-    const notices = (snapshot.blockerNotices ?? []).filter(
-      (notice: any) =>
-        Array.isArray(notice.actions) && notice.actions.some((action: any) => action.verb !== 'open_session'),
-    )
-    if (notices.length === 0) return null
-    const shown = open ? notices.slice(0, 6) : notices.slice(0, 1)
-    return h(
-      'div',
-      { className: 'sab-dock' },
-      h(
-        'button',
-        {
-          type: 'button',
-          className: 'sab-dock-head',
-          'aria-expanded': open ? 'true' : 'false',
-          onClick: () => setOpen(!open),
-        },
-        h('span', { className: 'sab-strong' }, `管家待处理 ${notices.length} 条`),
-        h('span', { className: 'sab-note' }, open ? '收起' : '展开'),
-      ),
-      h(
-        'div',
-        { className: 'sab-dock-list' },
-        ...shown.map((notice: any) =>
-          h(NoticeCard, {
-            key: notice.id,
-            notice,
-            snapshot,
-            api,
-            store,
-            onJump: (id: string) => nav.openSession(id),
-          }),
-        ),
-      ),
+      })),
     )
   }
 
@@ -2032,6 +2035,18 @@
       ),
     )
 
+    ctx.slots.inject('conversation.session.header.actions', () =>
+      ctx.slots.register(
+        {
+          name: 'conversation.session.header.actions',
+          id: 'superagent-workers',
+          order: 11,
+          inject: () => ({ store, nav }),
+        },
+        SessionWorkers,
+      ),
+    )
+
     ctx.slots.inject('sidebar.session.row.leading', () =>
       ctx.slots.register(
         {
@@ -2068,7 +2083,10 @@
           if (event?.type !== 'user/message') return null
           if (event.surfaceOp !== 'append') return null
           const source = event?.data?.source
-          if (!source || source.kind !== 'superagent-notice') return null
+          // sessionController.prompt 固定写入 kind:user，并把 requestId 存入 rpcId。
+          const wake = source?.kind === 'user' && typeof source.rpcId === 'string' &&
+            source.rpcId.startsWith('superagent-butler:wake:')
+          if (!wake && source?.kind !== 'superagent-notice') return null
           return { id: String(event.data.id), role: 'start', exclusive: true }
         },
         start(_context: any, match: any) {
@@ -2084,7 +2102,7 @@
           return context.state
         },
         buildViewNode(context: any) {
-          if (!context?.state) return null
+          if (!chatNotices(context?.state?.source).length) return null
           return {
             key: context.key,
             id: context.id,
@@ -2117,22 +2135,6 @@
       console.warn('[superagent-butler] notice row registration failed:', error)
     }
 
-    // ③ 管家会话输入框上方的「待处理」条：管家 idle 时 inject 还没落日志，靠它兜底。
-    try {
-      ctx.slots.inject('conversation.input.dock', () =>
-        ctx.slots.register(
-          {
-            name: 'conversation.input.dock',
-            id: 'superagent-notices',
-            order: 8,
-            inject: (sessionId: string) => ({ store, api, nav, sessionId }),
-          },
-          NoticeDock,
-        ),
-      )
-    } catch (error) {
-      console.warn('[superagent-butler] notice dock registration failed:', error)
-    }
   }
 
   ;(window as any).__ModuleLoader__.load({

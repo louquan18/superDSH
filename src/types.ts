@@ -68,10 +68,13 @@ export type ApprovalStatus =
   | 'auto_approved'
   | 'user_approved'
   | 'user_rejected'
+  | 'expired'
   | 'cancelled'
   | 'unavailable'
 
 export type Risk = 'low' | 'high' | 'unknown'
+
+export type WorkerModelTier = 'default' | 'complex' | 'vision'
 
 export type Json = any
 
@@ -107,6 +110,8 @@ export interface Project {
   cwd: string
   title: string
   mode: ProjectMode
+  /** 管家自己的项目模式，作用于该管家派出的 worker。 */
+  butlerModes?: Record<string, ProjectMode>
   createdAt: number
   updatedAt: number
 }
@@ -203,13 +208,17 @@ export interface Dispatch {
   /** 目标会话的来源；缺省按 'dsh'。 */
   source?: SourceKind
   fromButlerTurn?: number
-  /** 派出这个任务的管家会话；进度和卡点提醒只发给它。旧记录没有这个字段时广播给所有管家。 */
+  /** 派出这个任务的管家会话，进度和卡点提醒只发给它。旧记录缺省时保持未分配。 */
   fromButlerSessionId?: string
   text: string
   targetSessionId: string
   targetTitle?: string
   workspaceKey: string
   mode: 'reuse' | 'new'
+  /** 管家按任务需求选择的模型档位。 */
+  modelTier?: WorkerModelTier
+  /** 派发选用的模型路由，格式为 `provider/model`。 */
+  modelRoute?: string
   modeAtDispatch: ProjectMode
   requestId: string
   status: DispatchStatus
@@ -279,6 +288,8 @@ export interface Blocker {
   detectedAt: number
   lastSeenAt: number
   notifiedAt?: number
+  /** 本次审批的操作卡已投递或已进入离线队列。 */
+  approvalCardSentAt?: number
   reminderCount: number
   lastRemindedAt?: number
   resolvedAt?: number
@@ -299,6 +310,8 @@ export interface Blocker {
 export interface Approval {
   id: string
   sessionId: string
+  /** 子任务向宿主申请审批时的执行会话；sessionId 仍指向管家派发的 owner。 */
+  requestSessionId?: string
   toolName: string
   callId?: string
   argsSummary: string
@@ -448,6 +461,13 @@ export interface Snapshot {
   }
   projects: Project[]
   sessions: SessionView[]
+  /** 每个目标只取最新的未结束派发。该派发缺少管家归属时隐藏目标，列表按派发时间倒序。 */
+  activeWorkers: Array<{
+    butlerSessionId: string
+    sessionId: string
+    task: string
+    title: string
+  }>
   blockers: Blocker[]
   /** 待处理卡点的卡片数据（含按钮），管家对话里的「待处理条」直接用。 */
   blockerNotices: ButlerNotice[]
@@ -485,9 +505,9 @@ export interface Snapshot {
   pendingNotices?: Array<{
     targetButlerId: string
     count: number
-    /** 目标管家是否还在（false = 没人认领，正在等改投或等它回来）。 */
+    /** 目标管家是否在线，离线提醒等待所属管家回来。 */
     targetAlive: boolean
-    /** 通知来源的工作区，改投时用来判断是否同项目。 */
+    /** 通知来源的工作区，供用户查看积压提醒。 */
     projectKey?: string
     /** 最早一条的摘要，便于辨认是什么通知。 */
     sample?: string
@@ -647,6 +667,8 @@ export interface ButlerNoticeSource {
    * 进度已经有面板载体，再渲一次会让用户看到两遍（幂等要求）。
    */
   modelOnly?: boolean
+  /** 离线汇总内的派发通知，供对话恢复原始结果卡片。 */
+  dispatchNotices?: ButlerNotice[]
   summary: string
   notice: ButlerNotice
 }
@@ -655,7 +677,7 @@ export interface ButlerNoticeSource {
 export interface ButlerNoticePayload {
   text: string
   source?: ButlerNoticeSource
-  /** 派发这条任务的管家；缺省时广播给所有管家。 */
+  /** 派发这条任务的管家，缺省时从通知的 worker 会话推导归属。 */
   butlerSessionId?: string
 }
 
@@ -674,13 +696,20 @@ export interface RouteCandidate {
 
 export type RouteDecision =
   | { kind: 'status_query'; query?: string }
-  | { kind: 'reuse'; sessionId: string; reason: string; delivery?: 'queue' | 'wake' }
+  | {
+      kind: 'reuse'
+      sessionId: string
+      reason: string
+      delivery?: 'queue' | 'wake'
+      modelTier?: WorkerModelTier
+    }
   | {
       kind: 'new'
       projectKey: string
       cwd: string
       reason: string
       relatedSessionIds?: string[]
+      modelTier?: WorkerModelTier
     }
   | {
       kind: 'clarify'
@@ -739,9 +768,12 @@ export interface ClaudeSourceConfig {
 export interface Config {
   butler: {
     title: string
+    /** 管家模型路由，格式为 `provider/model`。 */
     model?: string
     cwd?: string
   }
+  /** 各档 worker 模型路由，格式为 `provider/model`。空配置沿用宿主。 */
+  workerModels: Partial<Record<WorkerModelTier, string>>
   routingWindowDays: number
   routingMaxCandidates: number
   topicRecentMessages: number
@@ -787,16 +819,16 @@ export interface Config {
     minutes: number
   }
   /**
-   * 卡点真唤醒（I-32 部分）：只有「确实需要人」的卡点才起 turn 叫管家，
-   * 其余类型仍走 inject（不唤醒）。
+   * 卡点真唤醒：审批、问题和其它确实需要人拍板的卡点起 turn 叫管家，
+   * 普通进度仍走面板和注入。
    */
   blockerWake: {
     enabled: boolean
     /** 允许真唤醒的卡点类型。 */
     kinds: string[]
-    /** 同一派发最多唤醒几次。 */
+    /** 同一派发的非审批卡点最多唤醒几次。 */
     maxPerDispatch: number
-    /** 同一派发两次唤醒的最小间隔。 */
+    /** 同一派发非审批卡点之间的最小唤醒间隔。 */
     minGapMs: number
   }
   /**
@@ -870,6 +902,7 @@ export interface Config {
 
 export const DEFAULT_CONFIG: Config = {
   butler: { title: 'SuperAgent 管家' },
+  workerModels: {},
   routingWindowDays: 14,
   routingMaxCandidates: 10,
   topicRecentMessages: 20,
@@ -892,7 +925,7 @@ export const DEFAULT_CONFIG: Config = {
   planReview: { allowReadOnlyBash: false },
   auditAllLowRisk: false,
   // I-32 部分：只对「确实要人拍板」的三类开真唤醒
-  blockerWake: { enabled: true, kinds: ['approval', 'decision', 'error'], maxPerDispatch: 3, minGapMs: 300_000 },
+  blockerWake: { enabled: true, kinds: ['approval', 'question', 'decision', 'error'], maxPerDispatch: 3, minGapMs: 300_000 },
   mcp: { batchApprove: true },
   settleSuggest: { enabled: true, cooldownMs: 6 * 60 * 60_000 },
   settleTtl: { enabled: false, minutes: 24 * 60 },

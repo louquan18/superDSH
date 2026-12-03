@@ -6,6 +6,7 @@
  * - 计划审查模式下没批计划 → 写操作被 deny；批了且命中 scope → low。
  * - 卡点确认模式 → 低风险白名单代批，其余转用户（approval answerer 的 allow/deny）。
  * - §4.2 dispatch 完成/失败结束门禁。
+ * - 管家只管理、读取和接收自己派出的 worker，归属与离线队列跨重启保留。
  */
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
@@ -15,6 +16,7 @@ import { afterEach, test } from 'node:test'
 import { SuperagentService } from '../../src/service.js'
 import { createButlerTools } from '../../src/butler-tools.js'
 import { apply as applyButlerPreset } from '../../src/butler/index.js'
+import type { ButlerNotice, Dispatch } from '../../src/types.js'
 
 interface Harness {
   ctx: any
@@ -161,9 +163,10 @@ function createHarness(cwd: string): Harness {
       }
     },
   }
-  ctx.on = (event: string, fn: (...args: any[]) => any) => {
+  ctx.on = (event: string, fn: (...args: any[]) => any, options?: { prepend?: boolean }) => {
     const list = listeners.get(event) ?? []
-    list.push(fn)
+    if (options?.prepend) list.unshift(fn)
+    else list.push(fn)
     listeners.set(event, list)
     return () => {
       listeners.set(event, (listeners.get(event) ?? []).filter((item) => item !== fn))
@@ -233,13 +236,11 @@ function createHarness(cwd: string): Harness {
       )
     },
     async approval(agent: any, request: any) {
-      const handler = (agent.__handlers as Array<{ event: string; fn: any }>).find(
-        (item) => item.event === 'approval/request',
-      )
-      assert.ok(handler, 'worker must install an approval answerer')
-      // 真实顺序：tools/pre-execute 先分类并记下 intent，原生 approval 再问。
-      const withCallId = { callId: agent.__lastCallId, ...request }
-      return await handler.fn(withCallId, async () => 'unavailable')
+      const handlers = listeners.get('approval/request') ?? []
+      const event = { agent, callId: agent.__lastCallId, ...request }
+      const answer = (i: number): Promise<any> =>
+        handlers[i] ? handlers[i](event, () => answer(i + 1)) : Promise.resolve('unavailable')
+      return answer(0)
     },
     async cleanup() {
       harness.service?.dispose()
@@ -262,6 +263,54 @@ async function boot(config: any = {}) {
   active.push(harness)
   return { harness, cwd }
 }
+
+test('根总线把托管子任务的审批交给派发者，手动会话与普通 fork 沿用宿主审批', async () => {
+  const { harness, cwd } = await boot()
+  const owner = harness.addAgent('dispatch-owner', cwd)
+  await harness.service.listSessions(true)
+  await harness.service.dispatchExecute({ kind: 'reuse', sessionId: owner.id, reason: 'test' }, '部署前检查')
+  const child = harness.addAgent('delegated', cwd)
+  child.session.header.origin = 'subagent'
+  child.session.header.parentSession = owner.id
+  const grandchild = harness.addAgent('nested', cwd)
+  grandchild.session.header.origin = 'subagent'
+  grandchild.session.header.parentSession = child.id
+  const request = { callId: 'sub-call', toolName: 'bash', reason: 'escalate sandbox to workspace-write' }
+  const held = harness.approval(grandchild, request)
+  assert.ok(await waitFor(() => harness.service.store.listBlockers().some(b => b.relatedCallId === request.callId)))
+  const snapshot = await harness.service.snapshot()
+  const [approval] = snapshot.approvals
+  assert.equal(approval.sessionId, owner.id)
+  assert.equal(approval.requestSessionId, grandchild.id)
+  assert.match(approval.argsSummary, /nested/)
+  assert.equal((await harness.service.handleAction('approval_decide', { approvalId: approval.id })).ok, false)
+  assert.equal(harness.service.store.getApproval(approval.id)?.status, 'pending')
+  const notice = snapshot.blockerNotices.find(n => n.approvalId === approval.id)!
+  assert.ok((await harness.service.resolveBlocker(notice.blockerId!, 'reject')).ok)
+  assert.equal(await held, 'rejected')
+
+  const manual = harness.addAgent('manual-approval', cwd)
+  assert.equal(await harness.approval(manual, request), 'unavailable')
+  manual.session.header.parentSession = owner.id
+  assert.equal(await harness.approval(manual, request), 'unavailable')
+  assert.equal(harness.service.store.listApprovals().length, 1)
+})
+
+test('未接管的宿主审批可从管家待办定位，宿主决定后待办消失', async () => {
+  const { harness, cwd } = await boot()
+  const worker = harness.addAgent('host-approval-worker', cwd)
+  await harness.service.listSessions(true)
+  await harness.service.dispatchExecute({ kind: 'reuse', sessionId: worker.id, reason: 'test' }, '检查配置')
+  worker.status = 'running'
+  const ask = { id: 'native-1', toolName: 'bash', reason: 'needs access', callId: 'call-1' }
+  harness.emit('session/event', { id: worker.id }, { type: 'approval/asked', data: ask })
+  assert.ok(await waitFor(() => harness.service.store.findOpenBlocker(worker.id, 'host-approval:native-1') !== undefined))
+  const notice = (await harness.service.snapshot()).blockerNotices.find(n => n.callId === ask.callId)!
+  assert.deepEqual(notice.actions.map(a => a.verb), ['open_session'])
+  assert.equal((await harness.service.resolveBlocker(notice.blockerId!, 'approve')).ok, false)
+  harness.emit('session/event', { id: worker.id }, { type: 'approval/decided', data: { id: ask.id, outcome: 'rejected' } })
+  assert.ok(await waitFor(() => !harness.service.store.findOpenBlocker(worker.id, 'host-approval:native-1')))
+})
 
 test('手动 session 的写操作不受计划门禁约束', async () => {
   const { harness, cwd } = await boot()
@@ -473,6 +522,7 @@ test('§6.4 里程碑：新 done 条目推一次，重复上报不重复推', as
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-p1', reason: '集成测试' },
     '跑一下检查',
+    harness.service.butlerSessionId ?? undefined,
   )
 
   await harness.service.noteReport(worker, {
@@ -507,6 +557,7 @@ test('§6.4 完成：done 非空且 next 为空 → dispatch completed', async (
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-p2', reason: '集成测试' },
     '改一行',
+    harness.service.butlerSessionId ?? undefined,
   )
 
   await harness.service.noteReport(worker, {
@@ -672,6 +723,163 @@ test('没交过计划的只读派发任务：报完成就收尾，门禁解除',
     content: 'x',
   })
   assert.deepEqual(gate, { kind: 'allow' })
+})
+
+const workerRoutes = { default: 'text/fast', complex: 'reasoning/deep', vision: 'visual/reader' }
+
+async function bootWorkerRouting(workerModels: Partial<typeof workerRoutes> = workerRoutes) {
+  const { harness, cwd: tempDir } = await boot({ workerModels })
+  const cwd = await realpath(tempDir)
+  const { ctx, service } = harness
+  const catalog = new Map([
+    [workerRoutes.default, ['text']],
+    [workerRoutes.complex, ['text']],
+    [workerRoutes.vision, ['text', 'image']],
+  ])
+  ctx.llm = {
+    resolveModelInfo(provider: string, model: string) {
+      const inputModalities = catalog.get(`${provider}/${model}`)
+      return inputModalities && { inputModalities }
+    },
+  }
+  function addAgent(id: string, preset = 'default') {
+    const agent = harness.addAgent(id, cwd, preset)
+    let current = { provider: 'host', model: 'original' }
+    agent.model = {
+      current: () => ({ ...current }),
+      select(next: typeof current) { current = { ...next } },
+    }
+    return agent
+  }
+  const controller = ctx.sessionController
+  const create = controller.create.bind(controller)
+  controller.create = async (request: any) => {
+    const result = await create(request)
+    addAgent(result.sessionId, request.agentPreset)
+    return result
+  }
+  const deliveries: Array<{ sessionId: string; route: string }> = []
+  const prompt = controller.prompt.bind(controller)
+  controller.prompt = async (request: any) => {
+    const { provider, model } = harness.agents.get(request.sessionId).model.current()
+    deliveries.push({ sessionId: request.sessionId, route: `${provider}/${model}` })
+    return prompt(request)
+  }
+  const newDecision = {
+    kind: 'new' as const, cwd, projectKey: service.ensureProjectForCwd(cwd).key, reason: '测试',
+  }
+  return { harness, service, addAgent, newDecision, deliveries }
+}
+
+test('worker 模型路由：新建未指定档位用 default，空闲复用按 complex 换模后投递', async () => {
+  const { service, harness, addAgent, newDecision, deliveries } = await bootWorkerRouting()
+  const butlerId = await service.ensureButler()
+  const other = addAgent('other-worker')
+  const started = await service.dispatchExecute(newDecision, '运行检查', butlerId)
+  assert.equal(started.kind, 'reuse', JSON.stringify(started))
+  assert.equal(service.store.getDispatch(started.dispatchId)?.modelTier, 'default')
+  await service.listSessions(true)
+  const reuse = await service.dispatchExecute(
+    { kind: 'reuse', sessionId: started.sessionId, reason: '追查原因', modelTier: 'complex' },
+    '分析失败原因', butlerId,
+  )
+  assert.equal(reuse.sessionId, started.sessionId)
+  assert.deepEqual(deliveries, [
+    { sessionId: started.sessionId, route: workerRoutes.default },
+    { sessionId: started.sessionId, route: workerRoutes.complex },
+  ])
+  for (const agent of [harness.agents.get(butlerId), other]) {
+    assert.deepEqual(agent.model.current(), { provider: 'host', model: 'original' })
+  }
+})
+
+test('worker 模型路由：vision 指向纯文本模型时在创建会话前 clarify', async (t) => {
+  const { service, harness, newDecision } = await bootWorkerRouting({ ...workerRoutes, vision: workerRoutes.default })
+  const create = t.mock.method(harness.ctx.sessionController, 'create')
+  const result = await service.dispatchExecute({ ...newDecision, modelTier: 'vision' }, '检查 screenshots/page.png')
+  assert.equal(result.kind, 'clarify', JSON.stringify(result))
+  assert.equal(create.mock.callCount(), 0)
+  assert.equal(harness.prompts.length, 0)
+  assert.equal(service.store.listDispatches().length, 0)
+})
+
+test('worker 模型路由：只配 default 时按所请求的档位验证回退模型', async () => {
+  const text = await bootWorkerRouting({ default: workerRoutes.default })
+  const complex = await text.service.dispatchExecute({ ...text.newDecision, modelTier: 'complex' }, '分析竞态')
+  assert.equal(complex.modelRoute, workerRoutes.default)
+  const missingVision = await text.service.dispatchExecute({ ...text.newDecision, modelTier: 'vision' }, '读图')
+  assert.equal(missingVision.kind, 'clarify')
+  assert.equal(text.deliveries.length, 1)
+
+  const image = await bootWorkerRouting({ default: workerRoutes.vision })
+  const vision = await image.service.dispatchExecute({ ...image.newDecision, modelTier: 'vision' }, '读图')
+  assert.equal(vision.modelRoute, workerRoutes.vision)
+  assert.equal(vision.modelTier, 'vision')
+})
+
+test('worker 模型路由：运行中的 worker 与目标模型不符时保留旧任务', async (t) => {
+  const { service, harness, addAgent, deliveries } = await bootWorkerRouting()
+  const worker = addAgent('busy-worker')
+  const reuse = { kind: 'reuse' as const, sessionId: worker.id, reason: '测试' }
+  await service.listSessions(true)
+  const first = await service.dispatchExecute(reuse, '继续当前检查')
+  const original = service.store.currentDispatch(worker.id)
+  assert.ok(original)
+  assert.equal(original.id, first.dispatchId)
+  const oldStatus = original.status
+  worker.status = 'running'
+  harness.sessions.get(worker.id).running = true
+  const select = t.mock.method(worker.model, 'select')
+  const result = await service.dispatchExecute({ ...reuse, modelTier: 'complex' }, '分析新问题')
+  assert.equal(result.kind, 'clarify', JSON.stringify(result))
+  assert.equal(select.mock.callCount(), 0)
+  assert.deepEqual(worker.model.current(), { provider: 'text', model: 'fast' })
+  assert.deepEqual(deliveries, [{ sessionId: worker.id, route: workerRoutes.default }])
+  assert.equal(service.store.currentDispatch(worker.id)?.id, first.dispatchId)
+  assert.equal(service.store.getDispatch(first.dispatchId)?.status, oldStatus)
+  assert.equal(service.store.listDispatches().length, 1)
+})
+
+test('worker 模型路由：vision 任务改派到另一 worker 时沿用原模型', async () => {
+  const { service, addAgent, newDecision, deliveries } = await bootWorkerRouting()
+  const target = addAgent('replacement-worker')
+  const first = await service.dispatchExecute({ ...newDecision, modelTier: 'vision' }, '检查 screenshots/page.png')
+  assert.equal(first.kind, 'reuse', JSON.stringify(first))
+  await service.listSessions(true)
+  const moved = await service.reassign(first.dispatchId, target.id)
+  assert.equal(moved.ok, true, JSON.stringify(moved))
+  const next = service.store.currentDispatch(target.id)
+  assert.ok(next)
+  assert.equal(next.text, '检查 screenshots/page.png')
+  assert.equal(next.modelTier, 'vision')
+  assert.equal(next.modelRoute, workerRoutes.vision)
+  assert.deepEqual(deliveries, [
+    { sessionId: first.sessionId, route: workerRoutes.vision },
+    { sessionId: target.id, route: workerRoutes.vision },
+  ])
+})
+
+test('worker 模型路由：未配置 workerModels 时沿用宿主派发流程', async () => {
+  const { harness, cwd: tempDir } = await boot()
+  const cwd = await realpath(tempDir)
+  const { service } = harness
+  const fresh = await service.dispatchExecute(
+    { kind: 'new', cwd, projectKey: service.ensureProjectForCwd(cwd).key, reason: '测试', modelTier: 'vision' },
+    '检查截图',
+  )
+  assert.equal(fresh.kind, 'reuse', JSON.stringify(fresh))
+  const worker = harness.addAgent(fresh.sessionId, cwd)
+  await service.listSessions(true)
+  const reused = await service.dispatchExecute(
+    { kind: 'reuse', sessionId: worker.id, reason: '测试', modelTier: 'complex' }, '分析结果',
+  )
+  assert.equal(reused.sessionId, worker.id)
+  assert.deepEqual(harness.prompts.map(item => item.sessionId), [worker.id, worker.id])
+  for (const result of [fresh, reused]) {
+    const dispatch = service.store.getDispatch(result.dispatchId)
+    assert.ok(dispatch)
+    assert.equal(dispatch.modelRoute, undefined)
+  }
 })
 
 /** 假 llm：记录每次请求，按 reply(command) 返回一段 text。 */
@@ -1034,7 +1242,75 @@ test('管家判定按 preset：非默认 id 的管家会话也能用 butler_* �
   assert.ok(!ids.includes('butler-2') && !ids.includes(primaryId), JSON.stringify(ids))
 })
 
-test('多个管家：派发任务的进度只发给派出它的管家，手动 session 的卡点广播给所有管家，离线管家上线后补发', async () => {
+function workerDispatch(id: string, fields: Partial<Dispatch> = {}): Dispatch {
+  return {
+    id, requestId: id, targetSessionId: 'worker-a', fromButlerSessionId: 'butler-a',
+    text: '核对结果', workspaceKey: 'project-a', mode: 'reuse', modeAtDispatch: 'gate_confirm',
+    status: 'accepted', reason: '测试', relatedSessionIds: [], createdAt: 1, ...fields,
+  }
+}
+
+async function seedWorkerOwner(harness: Harness, sessionId: string, butlerSessionId: string) {
+  await harness.service.store.putDispatch(workerDispatch(`owner-${sessionId}`, {
+    targetSessionId: sessionId,
+    fromButlerSessionId: butlerSessionId,
+    workspaceKey: harness.service.store.getSession(sessionId)?.projectKey ?? 'project-a',
+    status: 'completed',
+  }))
+}
+
+test('activeWorkers 当前派发缺少 owner 时隐藏目标，worker 历史归属仍保留', async () => {
+  const { harness } = await boot()
+  const { service } = harness
+  const summary = '验'.repeat(65)
+  for (const dispatch of [
+    workerDispatch('latest', { createdAt: 2, status: 'error', fromButlerSessionId: 'butler-b', text: `\n${summary}\n详细步骤`, targetTitle: '复核' }),
+    workerDispatch('older'),
+    workerDispatch('closed', { createdAt: 4, status: 'superseded', fromButlerSessionId: 'butler-b' }),
+    workerDispatch('manual', { targetSessionId: 'worker-manual', fromButlerSessionId: undefined }),
+    workerDispatch('other', { targetSessionId: 'worker-b', status: 'delivered' }),
+  ]) await service.store.putDispatch(dispatch)
+  assert.deepEqual((await service.snapshot()).activeWorkers, [
+    { butlerSessionId: 'butler-b', sessionId: 'worker-a', task: `${'验'.repeat(59)}…`, title: '复核' },
+    { butlerSessionId: 'butler-a', sessionId: 'worker-b', task: '核对结果', title: 'worker-b' },
+  ])
+  await service.store.putDispatch(workerDispatch('legacy', { createdAt: 3, fromButlerSessionId: undefined }))
+  assert.equal(service.store.currentDispatch('worker-a')?.id, 'legacy')
+  assert.equal(service.workerOwner('worker-a'), 'butler-b')
+  assert.deepEqual((await service.snapshot()).activeWorkers.map(worker => worker.sessionId), ['worker-b'])
+  assert.deepEqual((await service.snapshot('butler-b')).activeWorkers, [])
+  assert.deepEqual((await service.snapshot('butler-a')).activeWorkers.map(worker => worker.sessionId), ['worker-b'])
+})
+
+test('activeWorkers 包含未进入最近 50 条历史的派发', async () => {
+  const { harness } = await boot()
+  const { service } = harness
+  await service.store.putDispatch(workerDispatch('still-open'))
+  for (let i = 0; i < 50; i++) {
+    await service.store.putDispatch(workerDispatch(`history-${i}`, { status: 'completed', createdAt: i + 2 }))
+  }
+  const { activeWorkers, dispatches } = await service.snapshot()
+  assert.equal(dispatches.length, 50)
+  assert.ok(dispatches.every(item => item.id !== 'still-open'))
+  assert.deepEqual(activeWorkers.map(item => item.sessionId), ['worker-a'])
+})
+
+test('activeWorkers 随派发收尾更新', async () => {
+  const { harness, cwd } = await boot()
+  const { service } = harness
+  harness.addAgent('worker-a', cwd)
+  await service.listSessions(true)
+  const { dispatchId } = await service.dispatchExecute(
+    { kind: 'reuse', sessionId: 'worker-a', reason: '测试' }, '核对结果\n详细步骤', 'butler-a',
+  )
+  assert.deepEqual((await service.snapshot()).activeWorkers, [
+    { butlerSessionId: 'butler-a', sessionId: 'worker-a', task: '核对结果', title: 'title-worker-a' },
+  ])
+  assert.equal((await service.markDispatch(dispatchId, 'completed')).ok, true)
+  assert.deepEqual((await service.snapshot()).activeWorkers, [])
+})
+
+test('多个管家各收自己的进度，手动 worker 无通知，离线提醒只恢复给原 owner', async () => {
   const booted = await boot()
   const harness = booted.harness
   const cwd = await realpath(booted.cwd)
@@ -1072,15 +1348,27 @@ test('多个管家：派发任务的进度只发给派出它的管家，手动 s
   assert.match(secondText, /title-worker-m2/)
   assert.doesNotMatch(secondText, /title-worker-m1/)
 
-  // 手动 session 的卡点不属于任何管家：两个管家都收到；第二个管家离线时先排队，上线后补发
+  // 无归属的手动 worker 不进入任何管家的通知和队列。
   harness.agents.delete('butler-2')
-  await (harness.service as any).injectButlerNotice('【SuperAgent 提醒】\n- manual-m3 卡住了')
+  const manualDelivery = await harness.service.injectButlerNotice(
+    pendingItem('manual-m3', '【SuperAgent 提醒】manual-m3 卡住了').payload as any,
+  )
+  assert.deepEqual(manualDelivery, { delivered: false, queued: false, targets: 0 })
   const reminders = (agent: any) =>
     (agent.injected as any[])
       .map((message) => message.content.map((block: any) => block.text).join('\n'))
       .filter((text) => text.includes('manual-m3') || text.includes('离线期间'))
-  assert.equal(reminders(primary).length, 1)
+  assert.equal(reminders(primary).length, 0)
   assert.equal(reminders(second).length, 0)
+  assert.equal(harness.service.store.listPendingNotices().length, 0)
+  const ownedDelivery = await harness.service.injectButlerNotice(
+    pendingItem('worker-m2', '【SuperAgent 提醒】worker-m2 等待确认', second.id).payload as any,
+    second.id,
+  )
+  assert.equal(ownedDelivery.delivered, false)
+  assert.equal(ownedDelivery.queued, true)
+  assert.deepEqual(harness.service.store.listPendingNotices().map(item => item.butlerSessionId), [second.id])
+  assert.equal(reminders(primary).length, 0)
   harness.agents.set('butler-2', second)
   harness.emit('agent/created', { agent: second, source: 'resume' })
   assert.equal(reminders(second).length, 1)
@@ -1091,7 +1379,8 @@ test('卡点提醒带结构化 source：客户端据此渲染可点按钮', asyn
   // I-32 部分起 approval 默认走「真唤醒」，这条测的是**注入通道**的结构化协议，
   // 所以显式关掉真唤醒，让它走 inject。
   const { harness, cwd } = await boot({ blockerWake: { enabled: false } })
-  const { butler } = await withButler(harness, cwd)
+  const { butlerId, butler } = await withButler(harness, cwd)
+  await seedWorkerOwner(harness, 'worker-n1', butlerId)
   const at = Date.now()
   const blocker: any = {
     id: 'bl_notice1',
@@ -1348,6 +1637,7 @@ test('A 任务完成后有进度提醒，但不进待办条', async () => {
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-done', reason: '集成测试' },
     '跑一下检查',
+    harness.service.butlerSessionId ?? undefined,
   )
   await harness.service.noteReport(worker, {
     goal: '检查',
@@ -1396,6 +1686,7 @@ test('A2 running → idle 报「阶段结束」并带下一步', async () => {
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-stage', reason: '集成测试' },
     '跟一下这个任务',
+    harness.service.butlerSessionId ?? undefined,
   )
 
   // 先让扫描看到 running，否则分不清「从来没跑」和「跑完停了」。
@@ -1430,6 +1721,7 @@ test('B 老派发（没有 watchdog / 游标）不产生 watchdog，也不补报
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-legacy', reason: '集成测试' },
     '看一下现状',
+    harness.service.butlerSessionId ?? undefined,
   )
 
   // 模拟升级前创建的老记录：没有 watchdog、没有游标，已经放了 90 分钟。
@@ -1490,6 +1782,7 @@ test('A1 新派发播种：目标会话已有 done 历史时首扫不补报，�
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-seed', reason: '集成测试' },
     '新任务：接着干',
+    harness.service.butlerSessionId ?? undefined,
   )
   const dispatch = harness.service.store.currentDispatch('worker-seed')!
   assert.equal(dispatch.progress?.lastDoneCount, 3, '种子要记下创建时的 done 条数')
@@ -1534,6 +1827,7 @@ test('A1 noteReport 同样跳过种子里的历史 done，只报新增，且不�
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-seed-report', reason: '集成测试' },
     '新任务：接着干',
+    harness.service.butlerSessionId ?? undefined,
   )
 
   // worker 第一次上报把上一轮的 done 一起带上：报告路径不能把历史再报一遍。
@@ -1571,9 +1865,10 @@ test('B butler_send 传坏 sessionId：返回 session_not_found，不投递、�
   assert.equal(harness.prompts.length, beforePrompts, '校验失败不能投递')
   assert.equal(harness.service.store.listAudit().length, beforeAudit, '校验失败不能写审计')
 
-  // 存在的可写会话不受影响。
+  // 自己派出的可写会话可以发送。
   harness.addAgent('worker-send', cwd)
   await harness.service.listSessions(true)
+  await seedWorkerOwner(harness, 'worker-send', butlerId)
   const sent = await send.execute({ sessionId: 'worker-send', text: '继续' }, { agent: butler })
   assert.deepEqual(sent, { ok: true })
   assert.equal(harness.prompts.length, beforePrompts + 1)
@@ -1678,6 +1973,7 @@ test('B watchdog 口径：有会话活动不算停滞，彻底不动才报一次
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-watchdog', reason: '集成测试' },
     '跟一下这个任务',
+    harness.service.butlerSessionId ?? undefined,
   )
   const dispatch = harness.service.store.currentDispatch('worker-watchdog')!
   dispatch.watchdog = { expectedMinutes: 20, pollMinutes: 10 }
@@ -1759,6 +2055,7 @@ test('R3 工具参数错误导致的 turn 失败：派发标 error（可恢复�
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-r3', reason: '集成测试' },
     '改一下扫描',
+    harness.service.butlerSessionId ?? undefined,
   )
 
   turnError(
@@ -1791,6 +2088,7 @@ test('R1/R5 派发报错后提交方案：计划进 plans、管家能看到方�
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-r1', reason: '集成测试' },
     '改一下扫描',
+    harness.service.butlerSessionId ?? undefined,
   )
   turnError(harness, 'worker-r1', 'Unexpected token 已, is not valid JSON', 'INVALID_TOOL_OUTPUT')
   await tick()
@@ -1822,6 +2120,7 @@ test('R1 派发已中止且没审计划：不静默，出「中止但没审计�
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-r1b', reason: '集成测试' },
     '改一下扫描',
+    harness.service.butlerSessionId ?? undefined,
   )
   turnError(harness, 'worker-r1b', '模型超时', 'RATE_LIMITED')
   await tick()
@@ -1836,7 +2135,7 @@ test('R1 派发已中止且没审计划：不静默，出「中止但没审计�
   assert.match(blocker!.summary, /计划审查前中止/)
 })
 
-test('R2 手动 session 提交方案：正文落盘（skipped）并通知管家带 planId', async () => {
+test('R2 手动 session 提交方案正文落盘（skipped），无归属时不通知管家', async () => {
   const { harness, cwd } = await boot()
   const { butler } = await withButler(harness, cwd)
   const manual = harness.addAgent('manual-r2', cwd)
@@ -1852,11 +2151,8 @@ test('R2 手动 session 提交方案：正文落盘（skipped）并通知管家�
   assert.equal(plan!.status, 'skipped')
   assert.match(plan!.markdown, /只动 progress\.ts/)
 
-  const card = (butler.injected as any[])
-    .map((message) => message?.source?.notice)
-    .find((notice) => notice?.detail?.includes(submitted.planId))
-  assert.ok(card, '管家要收到一条带 planId 的通知')
-  assert.match(String(card.title), /提交了方案/)
+  assert.equal(butler.injected.length, 0)
+  assert.equal(harness.service.store.listPendingNotices().length, 0)
 })
 
 test('A2 短 turn（扫描没看到 running）也报阶段结束', async () => {
@@ -1867,6 +2163,7 @@ test('A2 短 turn（扫描没看到 running）也报阶段结束', async () => {
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-fast', reason: '集成测试' },
     '跑一下检查',
+    harness.service.butlerSessionId ?? undefined,
   )
   await harness.service.noteReport(worker, {
     goal: '检查',
@@ -1903,6 +2200,7 @@ test('R6 decision 卡点可以被回答：答复转发给 worker，卡点消失�
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-r6', reason: '集成测试' },
     '改一下扫描',
+    harness.service.butlerSessionId ?? undefined,
   )
   await harness.service.noteReport(worker, {
     goal: '改扫描',
@@ -1962,6 +2260,7 @@ test('R6 会话发不出去时，回答要返回明确错误而不是静默失�
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-r6b', reason: '集成测试' },
     '改一下扫描',
+    harness.service.butlerSessionId ?? undefined,
   )
   await harness.service.noteReport(worker, {
     goal: '改扫描',
@@ -2146,6 +2445,7 @@ test('B-1 唤醒有界：连续 10 次事件不超过 maxPerDispatch；关掉开
   const started = await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-b3', reason: 'B-1' },
     '做点事',
+    butlerId,
   )
   const dispatch = harness.service.store.getDispatch(started.dispatchId)!
 
@@ -2180,6 +2480,7 @@ test('B-1 唤醒：管家 running 时不唤醒', async () => {
   const started = await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-b4', reason: 'B-1' },
     '做点事',
+    butlerId,
   )
   const dispatch = harness.service.store.getDispatch(started.dispatchId)!
   butler.status = 'running'
@@ -2259,6 +2560,7 @@ test('P1 shadow：watchdog 命中 shadow 时只记台账、不发通知、也不
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-shadow', reason: '集成测试' },
     '跟一下这个任务',
+    harness.service.butlerSessionId ?? undefined,
   )
   const dispatch = harness.service.store.currentDispatch('worker-shadow')!
   dispatch.watchdog = { expectedMinutes: 20, pollMinutes: 10 }
@@ -2316,6 +2618,7 @@ test('P2 thread：派发建活、取代时复用同一件活、自报完成只�
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-t1', reason: 't' },
     '第一件事',
+    harness.service.butlerSessionId ?? undefined,
   )
   const first = harness.service.store.currentDispatch('worker-t1')!
   assert.ok(first.threadId, '派发要挂到一条活上')
@@ -2329,6 +2632,7 @@ test('P2 thread：派发建活、取代时复用同一件活、自报完成只�
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-t1', reason: 't2' },
     '继续这件事',
+    harness.service.butlerSessionId ?? undefined,
   )
   const second = harness.service.store.currentDispatch('worker-t1')!
   assert.equal(second.threadId, threadId, '取代上一条派发必须沿用同一件活')
@@ -2357,6 +2661,7 @@ test('P2 thread：人工标记完成即销账，并把名下卡点一起归档',
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-t2', reason: 't' },
     '干这件事',
+    harness.service.butlerSessionId ?? undefined,
   )
   const dispatch = harness.service.store.currentDispatch('worker-t2')!
   const threadId = dispatch.threadId!
@@ -2397,6 +2702,7 @@ test('P2 thread：还有未结束派发时拒绝销账', async () => {
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-t3', reason: 't' },
     '还没干完的活',
+    harness.service.butlerSessionId ?? undefined,
   )
   const dispatch = harness.service.store.currentDispatch('worker-t3')!
   const result = await harness.service.closeThread(dispatch.threadId!, 'done', 'user')
@@ -2413,6 +2719,7 @@ test('P2 thread：关掉开关后不建活，快照与工具都看不到', async
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-t4', reason: 't' },
     '关掉功能的活',
+    harness.service.butlerSessionId ?? undefined,
   )
   const stored = harness.service.store.currentDispatch('worker-t4')!
   assert.equal(stored.threadId, undefined, '关掉开关就不该挂 threadId')
@@ -2430,6 +2737,7 @@ test('P2 thread：长期不动的活自动标 abandoned，但绝不标 done', as
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-t5', reason: 't' },
     '一条没人管的老活',
+    harness.service.butlerSessionId ?? undefined,
   )
   const dispatch = harness.service.store.currentDispatch('worker-t5')!
   const threadId = dispatch.threadId!
@@ -2459,6 +2767,7 @@ test('I-28(1)：空闲 + 有完成信号 + next 为空 → 产出建议销账；
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-s1', reason: 't' },
     '把 util 的 bug 修了',
+    harness.service.butlerSessionId ?? undefined,
   )
   const dispatch = harness.service.store.currentDispatch('worker-s1')!
   const service: any = harness.service
@@ -2532,6 +2841,7 @@ test('I-28(1)：建议销账卡片带 dispatchId 和两个按钮；点「确认�
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-s2', reason: 't' },
     '干完但没人收尾的活',
+    harness.service.butlerSessionId ?? undefined,
   )
   const dispatch = harness.service.store.currentDispatch('worker-s2')!
   const threadId = dispatch.threadId!
@@ -2578,6 +2888,7 @@ test('I-28(1)：点「继续观察」后冷却期内不再建议', async () => {
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-s3', reason: 't' },
     '再观察一下的活',
+    harness.service.butlerSessionId ?? undefined,
   )
   const dispatch = harness.service.store.currentDispatch('worker-s3')!
   dispatch.suspectDoneAt = Date.now()
@@ -2631,6 +2942,7 @@ test('I-29：旧写法 mode / targetSessionId 被兼容，不再报 target_ambig
   const result: any = await harness.service.dispatchExecute(
     { mode: 'reuse', targetSessionId: 'worker-d1', reason: '旧写法' } as any,
     '用旧字段名派活',
+    harness.service.butlerSessionId ?? undefined,
   )
   assert.notEqual(result?.kind, 'clarify', `不该再要求澄清：${JSON.stringify(result)}`)
   assert.ok(harness.service.store.currentDispatch('worker-d1'))
@@ -2645,6 +2957,7 @@ test('I-29：字段写错时报错要带上实际收到的键名，便于自我�
   const result: any = await harness.service.dispatchExecute(
     { decision: 'new', cwd } as any,
     '字段写错的派发',
+    harness.service.butlerSessionId ?? undefined,
   )
   assert.equal(result?.kind, 'clarify')
   assert.equal(result?.reason, 'invalid_decision')
@@ -2718,6 +3031,7 @@ test('I-31(c)：同会话同 MCP 方法批过一次后不再逐次问（可关�
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-mcp', reason: 't' },
     '用 MCP 验一下页面',
+    harness.service.butlerSessionId ?? undefined,
   )
   const agent = harness.agents.get('worker-mcp')
   // 用会改变状态的方法：take_snapshot 现在属于只读，会直接放行，验不到审批路径
@@ -2761,6 +3075,7 @@ test('I-33：待审计划进对话卡片（带 planId 与入口），plan_detail
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-plan', reason: 't' },
     '改一下页面查询',
+    harness.service.butlerSessionId ?? undefined,
   )
 
   const submitted: any = await harness.service.submitPlan(harness.agents.get('worker-plan'), {
@@ -2798,6 +3113,7 @@ test('I-33(4)：gate_confirm 下方案不阻塞，但对话里要明确说清「
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-plan2', reason: 't' },
     '卡点确认模式下交个方案',
+    harness.service.butlerSessionId ?? undefined,
   )
 
   const submitted: any = await harness.service.submitPlan(harness.agents.get('worker-plan2'), {
@@ -2845,9 +3161,16 @@ function approvalBlocker(id: string, sessionId: string, extra: any = {}): any {
   }
 }
 
-test('I-32 部分：审批类卡点会「真唤醒」管家（起 turn），而不是只 inject', async () => {
+function approvalCards(butler: any): ButlerNotice[] {
+  return butler.injected
+    .filter((message: any) => message.source?.kind === 'superagent-notice' && message.source.notice?.category === 'approval')
+    .map((message: any) => message.source.notice)
+}
+
+test('I-32 部分：审批类卡点投一张可操作卡并唤醒管家', async () => {
   const { harness, cwd } = await boot()
-  const { butlerId } = await withButler(harness, cwd)
+  const { butlerId, butler } = await withButler(harness, cwd)
+  await seedWorkerOwner(harness, 'worker-w1', butlerId)
   const blocker = approvalBlocker('bl_w1', 'worker-w1')
   await harness.service.store.putBlocker(blocker)
   await (harness.service as any).maybeRemind(blocker)
@@ -2856,17 +3179,18 @@ test('I-32 部分：审批类卡点会「真唤醒」管家（起 turn），而�
   assert.equal(woke.length, 1, '审批要真的起一次 turn 叫管家')
   assert.match(promptText(woke[0]), /自动唤醒/)
   assert.match(promptText(woke[0]), /审批/)
-  // 唤醒之后不再重复注入同一条（避免用户看到两遍）
-  assert.equal(
-    (harness.agents.get(butlerId)!.injected as any[]).length,
-    0,
-    '走唤醒就不该同时再 inject',
-  )
+  const cards = approvalCards(butler)
+  assert.equal(cards.length, 1, '一次审批应投一张可操作卡')
+  assert.equal(cards[0].blockerId, blocker.id)
+  assert.equal(cards[0].approvalId, blocker.relatedApprovalId)
+  assert.deepEqual(cards[0].actions.map(action => action.verb), ['approve', 'reject', 'dismiss'])
 })
 
 test('I-32 部分：只对 approval / decision / error 唤醒，其它类型仍走注入', async () => {
   const { harness, cwd } = await boot()
   const { butlerId, butler } = await withButler(harness, cwd)
+  await seedWorkerOwner(harness, 'worker-w2', butlerId)
+  await seedWorkerOwner(harness, 'worker-w3', butlerId)
 
   // 用 stall：它既不在唤醒名单里，也不在 P1 的 shadow 名单里，能干净地验证「注入通道」
   const stalling: any = approvalBlocker('bl_w2', 'worker-w2', {
@@ -2890,9 +3214,40 @@ test('I-32 部分：只对 approval / decision / error 唤醒，其它类型仍�
   )
 })
 
+test('需要用户选择的问题也唤醒管家，由管家调用原生 ask_user_question', async () => {
+  const { harness, cwd } = await boot({ blockerWake: { minGapMs: 0 } })
+  const { butlerId } = await withButler(harness, cwd)
+  await seedWorkerOwner(harness, 'worker-question', butlerId)
+  const blocker: any = approvalBlocker('bl_question_wake', 'worker-question', {
+    kind: 'question',
+    relatedApprovalId: undefined,
+    relatedCallId: 'question-call',
+    summary: 'worker-question 需要你选择处理方式',
+    neededAction: '选择 A、B 或其他',
+    evidence: {
+      questions: [{
+        id: 'q1',
+        question: '测试失败后怎么处理？',
+        options: [
+          { label: 'A', description: '继续修复' },
+          { label: 'B', description: '停止任务' },
+        ],
+      }],
+    },
+  })
+  await harness.service.store.putBlocker(blocker)
+  await (harness.service as any).maybeRemind(blocker)
+  const prompt = harness.prompts.find((item) => item.sessionId === butlerId)
+  assert.ok(prompt)
+  assert.match(promptText(prompt!), /问题/)
+  assert.match(promptText(prompt!), /ask_user_question/)
+  assert.match(promptText(prompt!), /其他/)
+})
+
 test('I-32 部分：同签名只唤醒一次（落盘），重复扫描不再叫醒', async () => {
   const { harness, cwd } = await boot()
   const { butlerId } = await withButler(harness, cwd)
+  await seedWorkerOwner(harness, 'worker-w4', butlerId)
   const blocker = approvalBlocker('bl_w3', 'worker-w4')
   await harness.service.store.putBlocker(blocker)
 
@@ -2912,7 +3267,7 @@ test('I-32 部分：同签名只唤醒一次（落盘），重复扫描不再叫
   )
 })
 
-test('I-32 部分：每派发最多唤醒 3 次', async () => {
+test('I-32 部分：同一派发的 decision 卡点最多唤醒 3 次', async () => {
   const { harness, cwd } = await boot({ blockerWake: { minGapMs: 0 } })
   const { butlerId } = await withButler(harness, cwd)
   harness.addAgent('worker-w5', cwd)
@@ -2920,10 +3275,13 @@ test('I-32 部分：每派发最多唤醒 3 次', async () => {
   await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-w5', reason: 't' },
     '跑一下',
+    harness.service.butlerSessionId ?? undefined,
   )
 
   for (let i = 0; i < 5; i++) {
-    const blocker = approvalBlocker(`bl_wq${i}`, 'worker-w5')
+    const blocker = approvalBlocker(`bl_wq${i}`, 'worker-w5', {
+      kind: 'decision', signature: `decision:${i}`, relatedApprovalId: undefined,
+    })
     await harness.service.store.putBlocker(blocker)
     await (harness.service as any).maybeRemind(blocker)
   }
@@ -2934,9 +3292,77 @@ test('I-32 部分：每派发最多唤醒 3 次', async () => {
   )
 })
 
+test('同一派发连续提权逐条投卡并独立唤醒，重扫去重，点击只处理对应请求', async () => {
+  const { harness, cwd } = await boot({ blockerWake: { maxPerDispatch: 1 } })
+  const { service } = harness
+  const { butlerId, butler } = await withButler(harness, cwd)
+  const worker = harness.addAgent('escalation-worker', cwd)
+  await service.listSessions(true)
+  await service.dispatchExecute({ kind: 'reuse', sessionId: worker.id, reason: 'test' }, '运行检查', butlerId)
+  const dispatch = service.store.currentDispatch(worker.id)
+  assert.ok(dispatch)
+
+  const prompt = harness.ctx.sessionController.prompt
+  const wakes: Array<{ requestId: string; lastCard?: string }> = []
+  harness.ctx.sessionController.prompt = async (req: any) => {
+    if (req.sessionId === butlerId) {
+      wakes.push({ requestId: req.requestId, lastCard: approvalCards(butler).at(-1)?.callId })
+    }
+    return prompt(req)
+  }
+  const callIds = ['escalate-1', 'escalate-2', 'escalate-3']
+  const outcomes = new Map<string, string>()
+  for (const callId of callIds) {
+    void harness.approval(worker, {
+      callId, toolName: 'bash', reason: 'escalate sandbox to workspace-write: 写入检查结果',
+    }).then(outcome => outcomes.set(callId, outcome))
+    assert.ok(await waitFor(() => service.store.listBlockers().some(
+      blocker => blocker.relatedCallId === callId && blocker.reminderCount > 0,
+    )), `${callId} 应完成提醒投递`)
+  }
+
+  const cards = approvalCards(butler)
+  assert.deepEqual(cards.map(card => card.callId), callIds, '每次提权各投一张卡')
+  assert.deepEqual(wakes.map(wake => wake.lastCard), callIds, '每次提权都应在自己的卡送达后唤醒')
+  assert.equal(new Set(wakes.map(wake => wake.requestId)).size, callIds.length)
+  assert.equal(new Set(cards.map(card => card.blockerId)).size, callIds.length)
+  for (const card of cards) {
+    const approval = service.store.getApproval(card.approvalId!)
+    assert.equal(approval?.status, 'pending')
+    assert.equal(approval.callId, card.callId)
+    assert.equal(card.sessionId, worker.id)
+    assert.equal(card.dispatchId, dispatch.id)
+  }
+
+  async function rescan() {
+    await (service as any).scan()
+    assert.deepEqual(approvalCards(butler), cards, '重扫不应重复投卡')
+    assert.equal(wakes.length, callIds.length, '重扫不应重复唤醒')
+  }
+  await rescan()
+  assert.equal(outcomes.size, 0)
+  const expected = new Map<string, string>()
+  for (const [index, verb, outcome] of [
+    [1, 'reject', 'rejected'], [0, 'approve', 'allowed-once'], [2, 'approve', 'allowed-once'],
+  ] as const) {
+    const card = cards[index]
+    const button = card.actions.find(action => action.verb === verb)
+    assert.ok(button)
+    assert.ok((await service.handleAction('blocker_action', { blockerId: card.blockerId, action: button.verb })).ok)
+    expected.set(callIds[index], outcome)
+    assert.ok(await waitFor(() => outcomes.has(callIds[index])))
+    assert.deepEqual(outcomes, expected, '只有被点击卡片对应的 approval/request 应返回')
+    for (const pending of cards.filter(item => !expected.has(item.callId!))) {
+      assert.equal(service.store.getApproval(pending.approvalId!)?.status, 'pending')
+    }
+  }
+  await rescan()
+})
+
 test('I-32 部分：管家 running 时绝不打断，只投不叫', async () => {
   const { harness, cwd } = await boot()
   const { butlerId, butler } = await withButler(harness, cwd)
+  await seedWorkerOwner(harness, 'worker-w6', butlerId)
   butler.status = 'running'
   const blocker = approvalBlocker('bl_w6', 'worker-w6')
   await harness.service.store.putBlocker(blocker)
@@ -2946,7 +3372,37 @@ test('I-32 部分：管家 running 时绝不打断，只投不叫', async () => 
   assert.ok((butler.injected as any[]).length >= 1, '但要留下上下文')
 })
 
-// ---------------------------------------------------------------- I-34 补：改投规则
+test('待审 worker 超出常规扫描窗口，管家空闲后仍会收到审批唤醒，失败可重试', async () => {
+  const { harness, cwd } = await boot({
+    statusRefreshLimit: 0, maxRemindersPerBlocker: 1, blockerWake: { minGapMs: 0 },
+  })
+  const { butlerId, butler } = await withButler(harness, cwd)
+  const worker = harness.addAgent('pending-worker', cwd)
+  await harness.service.listSessions(true)
+  await harness.service.dispatchExecute({ kind: 'reuse', sessionId: worker.id, reason: 'test' }, '测试',
+    harness.service.butlerSessionId ?? undefined)
+  butler.status = 'running'
+  const held = harness.approval(worker, { callId: 'ask-1', toolName: 'bash', reason: '需要访问工作区外的路径' })
+  assert.ok(await waitFor(() => harness.service.store.listBlockers().some(b => b.relatedCallId === 'ask-1' && b.reminderCount > 0)))
+  butler.status = 'idle'
+  const prompt = harness.ctx.sessionController.prompt
+  const attempts: string[] = []
+  harness.ctx.sessionController.prompt = async (req: any) => {
+    if (req.sessionId === butlerId) {
+      attempts.push(req.requestId)
+      if (attempts.length === 1) throw new Error('temporarily offline')
+    }
+    return prompt(req)
+  }
+  for (let i = 0; i < 3; i++) await (harness.service as any).scan()
+  assert.equal(attempts.length, 2)
+  assert.equal(attempts[0], attempts[1])
+  const [approval] = (await harness.service.snapshot()).approvals
+  assert.ok((await harness.service.decideApproval(approval.id, 'deny')).ok)
+  assert.equal(await held, 'rejected')
+})
+
+// ---------------------------------------------------------------- I-34 补：离线队列归属
 
 /** 造一条「待投递提醒」，让 noticeProjectKey 能取到来源会话。 */
 function pendingItem(noticeSessionId: string, text = '【SuperAgent 提醒】测试', butlerSessionId = 'session-dead') {
@@ -2976,34 +3432,37 @@ async function seedManagedSession(harness: Harness, id: string, projectKey: stri
   } as any)
 }
 
-test('I-34 补：目标管家不存在 + 同 projectKey → 改投给当前管家', async () => {
+test('I-34 补：原管家不存在且同 projectKey，队列仍留给原 owner', async () => {
   const { harness, cwd } = await boot()
   const { butlerId, butler } = await withButler(harness, cwd)
   const project = harness.service.ensureProjectForCwd(cwd).key
   await seedManagedSession(harness, butlerId, project, true)
   await seedManagedSession(harness, 'worker-same', project)
+  await seedWorkerOwner(harness, 'worker-same', 'session-dead')
 
-  // 造一个「目标管家已不存在」的队列条目，来源是同项目的会话
+  // 同工作区也必须等待原管家恢复。
   const service: any = harness.service
   service.pendingButlerNotices.set('session-dead', [pendingItem('worker-same').payload])
 
   service.flushButlerNotices(butler)
   assert.equal(
     (butler.injected as any[]).length,
-    1,
-    '同项目应当改投成功（有注入）',
+    0,
+    '当前管家不能接收其他 owner 的队列',
   )
-  assert.equal(service.pendingButlerNotices.get('session-dead'), undefined, '改投后原键应清空')
+  assert.equal(service.pendingButlerNotices.get('session-dead')?.length, 1)
   const snapshot = await harness.service.snapshot()
-  assert.equal(snapshot.pendingNotices ?? undefined, undefined, '没有残留就不该有未送达标记')
+  assert.equal(snapshot.pendingNotices?.[0]?.targetButlerId, 'session-dead')
+  assert.equal((await harness.service.snapshot(butlerId)).pendingNotices, undefined)
 })
 
-test('I-34 补：不同 projectKey → 不改投、留在队列、快照标未送达', async () => {
+test('I-34 补：不同 projectKey 的离线队列只在原 owner 和全局快照可见', async () => {
   const { harness, cwd } = await boot()
   const { butlerId, butler } = await withButler(harness, cwd)
   const project = harness.service.ensureProjectForCwd(cwd).key
   await seedManagedSession(harness, butlerId, project, true)
   await seedManagedSession(harness, 'worker-other', 'cwd_other_project')
+  await seedWorkerOwner(harness, 'worker-other', 'session-dead')
 
   const service: any = harness.service
   service.pendingButlerNotices.set('session-dead', [pendingItem('worker-other').payload])
@@ -3021,13 +3480,16 @@ test('I-34 补：不同 projectKey → 不改投、留在队列、快照标未�
   assert.equal(row!.count, 1)
   assert.equal(row!.targetAlive, false, '目标管家已不在')
   assert.ok(!row!.projectKey || row!.projectKey === 'cwd_other_project')
+  assert.equal((await harness.service.snapshot(butlerId)).pendingNotices, undefined)
+  assert.equal((await harness.service.snapshot('session-dead')).pendingNotices?.[0]?.count, 1)
 })
 
-test('I-34 补：目标管家还活着时按原键投递（不改行为）', async () => {
+test('I-34 补：在线 owner 恢复时只投递自己原键内的 worker 提醒', async () => {
   const { harness, cwd } = await boot()
   const { butlerId, butler } = await withButler(harness, cwd)
   const project = harness.service.ensureProjectForCwd(cwd).key
   await seedManagedSession(harness, butlerId, project, true)
+  await seedWorkerOwner(harness, 'worker-x', butlerId)
 
   const service: any = harness.service
   // 条目原定发给这个管家自己
@@ -3187,31 +3649,28 @@ test('I-36 A：收到提问就落盘；重启后（waiter 丢失）快照里标�
   )
 })
 
-// ---------------------------------------------------------------- I-37 目标选择与必须开口
+// ---------------------------------------------------------------- I-37 owner 投递与必须开口
 
-test('I-37：派发者不在线 → 改投当前活跃管家并留痕', async () => {
+test('I-37：派发者离线时原 owner 落盘，在线管家不接收', async () => {
   const { harness, cwd } = await boot()
   const { butlerId, butler } = await withButler(harness, cwd)
 
-  // 派发者是一个不存在的管家会话
   const delivery = await harness.service.injectButlerNotice(
     { text: '【SuperAgent 提醒】某个 worker 在等审批' },
     'session-dead-butler',
   )
-  assert.equal(delivery.delivered, true, '要改投到在线管家，而不是塞进冷队列')
-  assert.ok((butler.injected as any[]).length >= 1, '活跃管家要收到')
-
-  const redirect = harness.service.store
-    .listAudit()
-    .find((item) => item.action === 'notify_redirect')
-  assert.ok(redirect, '改投必须留痕')
-  assert.match(String(redirect!.note), /session-dead-butler/)
-  assert.match(String(redirect!.note), new RegExp(String(butlerId).slice(0, 12)))
+  assert.equal(delivery.delivered, false)
+  assert.equal(delivery.queued, true)
+  assert.equal(butler.injected.length, 0)
+  assert.deepEqual(harness.service.store.listPendingNotices().map(item => item.butlerSessionId), ['session-dead-butler'])
+  assert.equal((await harness.service.snapshot(butlerId)).pendingNotices, undefined)
+  assert.equal(harness.service.store.listAudit().some(item => item.action === 'notify_redirect'), false)
 })
 
-test('I-37：唤醒目标也选在线管家（派发者离线时）', async () => {
+test('I-37：owner 离线时不唤醒其他在线管家', async () => {
   const { harness, cwd } = await boot()
-  const { butlerId } = await withButler(harness, cwd)
+  await withButler(harness, cwd)
+  await seedWorkerOwner(harness, 'worker-target', 'session-dead-butler')
   const decision = (harness.service as any).shouldWakeForBlocker(
     approvalBlocker('blk_target', 'worker-target'),
     {
@@ -3220,8 +3679,8 @@ test('I-37：唤醒目标也选在线管家（派发者离线时）', async () =
       progress: { notified: [], woke: [] },
     },
   )
-  assert.equal(decision.wake, true)
-  assert.equal(decision.butlerId, butlerId, '要唤醒在线管家，而不是死会话')
+  assert.equal(decision.wake, false)
+  assert.equal(harness.prompts.length, 0)
 })
 
 test('I-37：唤醒后一句话不说 → 记 wake_silent；说了就不记', async () => {
@@ -3262,7 +3721,7 @@ test('I-37：唤醒后一句话不说 → 记 wake_silent；说了就不记', as
   )
 })
 
-test('I-37：改投优先同 projectKey；没有再跨项目并标记；审计三要素可查', async () => {
+test('I-37：同项目和跨项目的在线管家均不能接收离线 owner 的 worker 提醒', async () => {
   const { harness, cwd } = await boot()
   const { butlerId, butler } = await withButler(harness, cwd)
   const projectA = harness.service.ensureProjectForCwd(cwd).key
@@ -3273,6 +3732,7 @@ test('I-37：改投优先同 projectKey；没有再跨项目并标记；审计�
   await seedManagedSession(harness, 'butler-other', 'cwd_other_project', true)
   // 通知来源也在那个工作区
   await seedManagedSession(harness, 'worker-other', 'cwd_other_project')
+  await seedWorkerOwner(harness, 'worker-other', 'session-dead')
 
   const notice = (text: string) =>
     ({
@@ -3292,34 +3752,20 @@ test('I-37：改投优先同 projectKey；没有再跨项目并标记；审计�
       },
     })
 
-  // ① 同项目优先：派发者不在线 → 应改投 butler-other（同工作区），而不是活跃管家
-  await harness.service.injectButlerNotice(notice('【SuperAgent 提醒】同项目改投') as any, 'session-dead')
-  assert.ok((second.injected as any[]).length >= 1, '同工作区的在线管家优先')
-  assert.equal(
-    (butler.injected as any[]).length,
-    0,
-    '有同工作区候选时不该跨项目投给活跃管家',
-  )
-  const firstAudit = harness.service.store
-    .listAudit()
-    .filter((item) => item.action === 'notify_redirect')
-    .at(-1)!
-  assert.equal(firstAudit.fromButlerId, 'session-dead', '审计要有原目标')
-  assert.equal(firstAudit.toButlerId, 'butler-other', '审计要有最终目标')
-  assert.equal(firstAudit.redirectReason, 'online-butler(same-project)')
-  assert.equal(firstAudit.crossProject, false)
+  const sameProject = await harness.service.injectButlerNotice(notice('【SuperAgent 提醒】同项目等待原 owner') as any, 'session-dead')
+  assert.equal(sameProject.delivered, false)
+  assert.equal(sameProject.queued, true)
+  assert.equal(second.injected.length, 0)
+  assert.equal(butler.injected.length, 0)
 
-  // ② 没有同项目候选 → 跨项目改投给活跃管家，并标记 crossProject
   harness.agents.delete('butler-other')
-  await harness.service.injectButlerNotice(notice('【SuperAgent 提醒】跨项目改投') as any, 'session-dead')
-  assert.ok((butler.injected as any[]).length >= 1, '没有同项目候选时要退回活跃管家')
-  const secondAudit = harness.service.store
-    .listAudit()
-    .filter((item) => item.action === 'notify_redirect')
-    .at(-1)!
-  assert.equal(secondAudit.toButlerId, butlerId)
-  assert.equal(secondAudit.crossProject, true, '跨工作区必须标记出来')
-  assert.match(String(secondAudit.note), /跨工作区/)
+  const crossProject = await harness.service.injectButlerNotice(notice('【SuperAgent 提醒】跨项目等待原 owner') as any, 'session-dead')
+  assert.equal(crossProject.delivered, false)
+  assert.equal(crossProject.queued, true)
+  assert.equal(butler.injected.length, 0)
+  assert.equal(harness.service.store.listPendingNotices().length, 2)
+  assert.ok(harness.service.store.listPendingNotices().every(item => item.butlerSessionId === 'session-dead'))
+  assert.equal(harness.service.store.listAudit().some(item => item.action === 'notify_redirect'), false)
 })
 
 // ---------------------------------------------------------------- I-37 2A：开口监测落盘
@@ -3482,4 +3928,1093 @@ test('I-39：字符串入参归一化成数组落盘，快照里仍是数组', a
   assert.ok(view, '快照里要有这个会话')
   assert.ok(Array.isArray(view.softStatus.done), '客户端读到的形状必须仍是数组')
   assert.deepEqual(view.softStatus.done, stored.done)
+})
+
+async function setupEscalationWorker(mode: 'gate_confirm' | 'plan_review' = 'gate_confirm') {
+  const { harness, cwd } = await boot()
+  const agent = harness.addAgent('worker-i38', cwd)
+  await harness.service.listSessions(true)
+  await harness.service.setMode(harness.service.ensureProjectForCwd(cwd).key, mode)
+  await harness.service.dispatchExecute({ kind: 'reuse', sessionId: agent.id, reason: 'I-38' }, '运行测试')
+  harness.emit('session/event', { id: agent.id }, { type: 'turn/start', seq: 1 })
+  return { harness, cwd, agent }
+}
+
+async function requestCombinedGate(harness: Harness, agent: any, signal: AbortSignal) {
+  const gate = agent.__handlers.find((h: any) => h.event === 'tools/pre-execute').fn
+  const args = { command: 'npm test', sandbox_permissions: 'workspace-write', justification: '写入测试结果' }
+  const callId = 'same-call'
+  const decision = await gate({ agent, signal, name: 'bash', callId, arguments: args }, async () => ({ kind: 'allow' }))
+  assert.equal(decision.kind, 'ask')
+  assert.match(decision.reason, /同时允许执行操作和使用沙箱模式 workspace-write/)
+  const request = { callId, signal, toolName: 'bash' }
+  const held = harness.approval(agent, { ...request, reason: decision.reason })
+  const pending = harness.service.store.listApprovals().filter(a => a.status === 'pending')
+  assert.equal(pending.length, 1)
+  assert.equal(pending[0].requestSessionId, undefined)
+  assert.equal((await harness.service.decideApproval(pending[0].id, 'allow')).ok, true)
+  assert.equal(await held, 'allowed-once')
+  return { ...request, reason: `escalate sandbox to ${args.sandbox_permissions}: ${args.justification}` }
+}
+
+test('I-38：一次显式授权供匹配的原生提权消费，重放相同请求仍需人工', async () => {
+  const { harness, agent } = await setupEscalationWorker()
+  const request = await requestCombinedGate(harness, agent, new AbortController().signal)
+  const native = harness.approval(agent, request)
+  assert.equal(harness.service.store.listApprovals().length, 1)
+  assert.equal(await native, 'allowed-once')
+  const replay = harness.approval(agent, request)
+  const pending = harness.service.store.listApprovals().find(a => a.status === 'pending')
+  assert.ok(pending)
+  await harness.service.decideApproval(pending.id, 'deny')
+  assert.equal(await replay, 'rejected')
+})
+
+test('I-38：同级权限即使宿主直接执行，高风险命令也须先通过 gate', async () => {
+  const { harness, agent } = await setupEscalationWorker()
+  const effectiveMode = 'workspace-write'
+  agent.ctx.tools.get = () => ({ parameters: { properties: { sandbox_permissions: { enum: [effectiveMode] } } } })
+  const args = { command: 'git push origin main', sandbox_permissions: effectiveMode, justification: '发布' }
+  const gate = await harness.gate(agent, 'bash', args)
+  assert.equal(gate.kind, 'ask')
+  const held = harness.approval(agent, { toolName: 'bash', reason: gate.reason })
+  const pending = harness.service.store.listApprovals().find(a => a.status === 'pending')
+  assert.ok(pending)
+  await harness.service.decideApproval(pending.id, 'deny')
+  assert.equal(await held, 'rejected')
+})
+
+test('I-38：mode、理由、执行信号或调用生命周期改变都须重新审批', async () => {
+  for (const change of ['mode', 'justification', 'signal', 'result', 'turn', 'new gate']) {
+    const { harness, agent } = await setupEscalationWorker()
+    const request = await requestCombinedGate(harness, agent, new AbortController().signal)
+    if (change === 'mode') request.reason = request.reason.replace('workspace-write', 'danger-full-access')
+    if (change === 'justification') request.reason += '（另一用途）'
+    if (change === 'signal') request.signal = new AbortController().signal
+    if (change === 'result') harness.emit('session/event', { id: agent.id }, { type: 'tool/result', data: { callId: request.callId } })
+    if (change === 'turn') harness.emit('session/event', { id: agent.id }, { type: 'turn/end', seq: 2 })
+    if (change === 'new gate') await harness.gate(agent, 'bash', { command: 'npm test' }, request.callId)
+    const held = harness.approval(agent, request)
+    const pending = harness.service.store.listApprovals().find(a => a.status === 'pending')
+    assert.ok(pending, change)
+    await harness.service.decideApproval(pending.id, 'deny')
+    assert.equal(await held, 'rejected')
+  }
+})
+
+test('I-38：工具内部提权即使关联到低风险 intent 或缺少 intent，也逐条等待人工', async () => {
+  const { harness, agent } = await setupEscalationWorker()
+  await harness.gate(agent, 'bash', { command: 'npm test' }, 'cached-low')
+  for (const callId of ['cached-low', 'internal-only']) {
+    const outcome = harness.approval(agent, { toolName: 'bash', callId, reason: 'escalate sandbox to workspace-write: 测试' })
+    const pending = harness.service.store.listApprovals().find(a => a.callId === callId)
+    assert.equal(pending?.status, 'pending')
+    assert.equal((await harness.service.decideApproval(pending.id, 'deny')).ok, true)
+    assert.equal(await outcome, 'rejected')
+  }
+})
+
+test('I-38：保留计划门禁、其它插件的 gate 及同名工具无提权实现时的审批', async () => {
+  const { harness, cwd, agent } = await setupEscalationWorker('plan_review')
+  const args = { file_path: path.join(cwd, 'src/a'), content: 'x', sandbox_permissions: 'workspace-write', justification: '写入测试文件' }
+  assert.equal((await harness.gate(agent, 'write', args)).kind, 'deny')
+  const plan = await harness.service.submitPlan(agent, { title: '写源码', plan: '改 src', scope: { items: [{ id: 'P1', description: '源码', paths: ['src/**'] }] } })
+  assert.equal((await harness.service.reviewPlan(plan.planId, 'approve', undefined)).ok, true)
+  assert.equal((await harness.gate(agent, 'write', args)).kind, 'ask')
+  assert.equal((await harness.gate(agent, 'write', { ...args, file_path: path.join(cwd, 'other') })).kind, 'ask')
+  const gate = agent.__handlers.find((h: any) => h.event === 'tools/pre-execute').fn
+  for (const kind of ['ask', 'deny', 'cancel']) {
+    const downstream = { kind, reason: 'host policy' }
+    assert.deepEqual(await gate({ name: 'write', arguments: args, callId: 'policy' }, async () => downstream), downstream)
+  }
+  agent.ctx.tools.get = () => ({ parameters: { properties: {} } })
+  assert.equal((await harness.gate(agent, 'write', args)).kind, 'ask')
+})
+
+test('I-38：丢失 waiter 和重启遗留 pending 都明确过期，旧卡不能影响同 callId 的新请求', async () => {
+  const { harness, agent } = await setupEscalationWorker()
+  const store = harness.service.store
+  const orphan = { sessionId: agent.id, toolName: 'bash', callId: 'retry', argsSummary: 'npm test', risk: 'high' as const, status: 'pending' as const, createdAt: Date.now() }
+  for (const id of ['lost-allow', 'lost-deny', 'restart']) await store.putApproval({ ...orphan, id })
+  for (const decision of ['allow', 'deny'] as const) {
+    const result = await harness.service.decideApproval(`lost-${decision}`, decision)
+    assert.equal(result.ok, false)
+    assert.equal(result.reason, 'approval_expired')
+    assert.equal(store.getApproval(`lost-${decision}`)?.status, 'expired')
+  }
+  harness.service.dispose()
+  harness.service = await SuperagentService.create(harness.ctx, {})
+  const recoveredStore = harness.service.store
+  assert.equal(recoveredStore.getApproval('restart')?.status, 'expired')
+  const outcome = harness.approval(agent, { callId: 'retry', toolName: 'bash', reason: 'escalate sandbox to workspace-write: 重试' })
+  const fresh = recoveredStore.listApprovals().find(a => a.status === 'pending')
+  assert.ok(fresh)
+  assert.equal((await harness.service.decideApproval('restart', 'allow')).reason, 'approval_expired')
+  assert.equal(recoveredStore.getApproval(fresh.id)?.status, 'pending')
+  assert.ok((await harness.service.decideApproval(fresh.id, 'deny')).ok)
+  assert.equal(await outcome, 'rejected')
+  assert.equal(recoveredStore.listAudit().some(a => a.action === 'user_approved'), false)
+})
+
+test('I-38：pending 写入期间取消也能结清，迟到的点击不会产生授权', async () => {
+  const { harness, agent } = await setupEscalationWorker()
+  const abort = new AbortController()
+  const outcome = harness.approval(agent, { toolName: 'bash', callId: 'aborted-request', signal: abort.signal })
+  abort.abort()
+  assert.equal(await outcome, 'cancelled')
+  const [approval] = harness.service.store.listApprovals()
+  assert.equal(approval.status, 'cancelled')
+  assert.equal((await harness.service.decideApproval(approval.id, 'allow')).ok, false)
+})
+
+test('I-38：第一次决定已经送达、终态还在落盘时，并发点击不会把审批写成 expired', async () => {
+  const { harness, agent } = await setupEscalationWorker()
+  const store = harness.service.store
+  const held = harness.approval(agent, { callId: 'double-click', toolName: 'bash' })
+  const [approval] = store.listApprovals()
+  const originalGet = store.getApproval.bind(store)
+  const originalPut = store.putApproval.bind(store)
+  // 隔离未提交的对象，确保第二次点击从持久层仍能读到 pending。
+  store.getApproval = id => structuredClone(originalGet(id))
+  let release!: () => void
+  const paused = new Promise<void>(resolve => { release = resolve })
+  store.putApproval = async record => {
+    if (record.status === 'user_approved') await paused
+    await originalPut(record)
+  }
+  const first = harness.service.decideApproval(approval.id, 'allow')
+  try {
+    assert.equal(await held, 'allowed-once')
+    assert.equal(store.getApproval(approval.id)?.status, 'pending')
+    const second = await harness.service.decideApproval(approval.id, 'deny')
+    assert.equal(second.ok, false)
+    assert.match(second.message, /正在处理/)
+    assert.equal(store.getApproval(approval.id)?.status, 'pending')
+  } finally {
+    release()
+  }
+  assert.equal((await first).ok, true)
+  assert.equal(store.getApproval(approval.id)?.status, 'user_approved')
+  assert.deepEqual(store.listAudit().filter(a => a.callId === 'double-click').map(a => a.action), ['user_approved'])
+})
+
+test('离线审批回放在普通提醒溢出后逐张投递，失败的原卡留队重试', async () => {
+  const { harness, cwd } = await boot({ blockerWake: { enabled: false } })
+  const { service } = harness
+  const { butlerId, butler } = await withButler(harness, cwd)
+  const worker = harness.addAgent('offline-worker', cwd)
+  await service.listSessions(true)
+  await service.dispatchExecute({ kind: 'reuse', sessionId: worker.id, reason: 'test' }, '运行检查', butlerId)
+  harness.agents.delete(butlerId)
+  const held = new Map<string, Promise<any>>()
+  for (const callId of ['first', 'retry', 'decided']) {
+    held.set(callId, harness.approval(worker, { callId, toolName: 'bash', reason: 'escalate sandbox to workspace-write' }))
+    assert.ok(await waitFor(() => service.store.listPendingNotices().some(n => n.payload.source?.notice.callId === callId)))
+  }
+  const decided = service.store.listApprovals().find(a => a.callId === 'decided')!
+  assert.ok((await service.decideApproval(decided.id, 'deny')).ok)
+  assert.equal(await held.get('decided'), 'rejected')
+  for (let i = 0; i < 22; i++) await service.injectButlerNotice(`普通提醒 ${i}`, butlerId)
+  const progress: ButlerNotice = {
+    id: 'dispatch-result', at: 1, kind: 'progress', category: 'dispatch',
+    severity: 'info', title: '派发结果', actions: [],
+  }
+  await service.injectButlerNotice({ text: progress.title, source: {
+    kind: 'superagent-notice', form: 'notice', summary: progress.title, notice: progress,
+  } }, butlerId)
+  const queued = service.store.listPendingNotices()
+  assert.equal(queued.length, 23)
+  const retry = queued.find(n => n.payload.source?.notice.callId === 'retry')!.payload
+  const inject = butler.inject
+  butler.inject = (message: any) => {
+    if (message.source.notice.callId === 'retry') throw new Error('暂时无法注入')
+    inject(message)
+  }
+  harness.agents.set(butlerId, butler)
+  const resume = () => harness.emit('agent/created', { agent: butler, source: 'resume' })
+  resume()
+  assert.deepEqual(approvalCards(butler).map(card => card.callId), ['first'])
+  const summary = butler.injected.at(-1).source
+  assert.equal(summary.modelOnly, true)
+  assert.match(summary.notice.title, /新增 20 条/)
+  assert.deepEqual(summary.dispatchNotices, [progress])
+  assert.deepEqual(service.store.listPendingNotices().map(n => n.payload.source), [retry.source])
+  butler.inject = inject
+  await (service as any).scan()
+  resume()
+  assert.deepEqual(approvalCards(butler).map(card => card.callId), ['first', 'retry'])
+  assert.deepEqual(butler.injected.at(-1).source, retry.source)
+  assert.equal(service.store.listPendingNotices().length, 0)
+  for (const card of approvalCards(butler)) {
+    assert.ok((await service.resolveBlocker(card.blockerId!, 'approve')).ok)
+    assert.equal(await held.get(card.callId!), 'allowed-once')
+  }
+})
+
+test('离线审批回放保留宿主 open 卡，跳过缺失卡点和丢失应答句柄的旧审批', async () => {
+  const { harness, cwd } = await boot()
+  const { service } = harness
+  const { butlerId, butler } = await withButler(harness, cwd)
+  await seedWorkerOwner(harness, 'worker', butlerId)
+  const { buildBlockerNotice, noticeSource } = await import('../../src/blockers.js')
+  harness.agents.delete(butlerId)
+  const host = approvalBlocker('host', 'worker', { relatedApprovalId: undefined, evidence: { hostApprovalId: 'ask' } })
+  const expired = approvalBlocker('old', 'worker')
+  await service.store.putBlocker(host)
+  await service.store.putBlocker(expired)
+  await service.store.putApproval({ id: expired.relatedApprovalId, sessionId: 'worker', toolName: 'bash', risk: 'high', argsSummary: '', status: 'pending', createdAt: 1 })
+  for (const blocker of [host, host, expired, approvalBlocker('missing', 'worker')]) {
+    await service.injectButlerNotice({ text: blocker.summary, source: noticeSource(buildBlockerNotice(blocker)) }, butlerId)
+  }
+  harness.agents.set(butlerId, butler)
+  harness.emit('agent/created', { agent: butler, source: 'resume' })
+  assert.deepEqual(approvalCards(butler).map(card => card.blockerId), ['host'])
+  assert.equal(butler.injected.length, 1)
+  assert.deepEqual(approvalCards(butler)[0].actions.map(action => action.verb), ['open_session'])
+  assert.equal(service.store.listPendingNotices().length, 0)
+})
+
+test('管家模型生命周期：默认管家和手动管家 preset 使用 butler.model，切出时不恢复 undefined', async () => {
+  const { harness, cwd } = await boot({ butler: { model: 'butler/provider-model' } })
+  const modelCalls = new Map<string, any[]>()
+  const attachModel = (agent: any, current: any = undefined) => {
+    const calls: any[] = []
+    modelCalls.set(agent.id, calls)
+    let selected = current
+    agent.model = {
+      current: () => selected === undefined ? undefined : { ...selected },
+      select(next: any) {
+        if (!next?.provider || !next.model) throw new Error('model route must be complete')
+        calls.push({ ...next })
+        selected = { ...next }
+      },
+    }
+    return agent
+  }
+  const announce = (agent: any) => harness.emit('agent/created', { agent, source: 'resume' })
+
+  const manual = attachModel(harness.addAgent('manual-butler', cwd, 'standard'))
+  manual.session.header.agentPreset = 'superagent-butler'
+  harness.sessions.get(manual.id).agentPreset = 'superagent-butler'
+  harness.emit(
+    'session/event',
+    { id: manual.id },
+    { type: 'agent-preset/selected', data: { agentPreset: 'superagent-butler' } },
+  )
+  await new Promise<void>(resolve => queueMicrotask(resolve))
+  assert.deepEqual(manual.model.current(), {
+    provider: 'butler',
+    model: 'provider-model',
+  })
+  assert.deepEqual(modelCalls.get(manual.id), [{
+    provider: 'butler',
+    model: 'provider-model',
+  }])
+
+  harness.emit(
+    'session/event',
+    { id: manual.id },
+    { type: 'agent-preset/selected', data: { agentPreset: 'standard' } },
+  )
+  await new Promise<void>(resolve => queueMicrotask(resolve))
+  assert.deepEqual(modelCalls.get(manual.id), [{
+    provider: 'butler',
+    model: 'provider-model',
+  }])
+
+  const create = harness.ctx.sessionController.create.bind(harness.ctx.sessionController)
+  harness.ctx.sessionController.create = async (request: any) => {
+    const result = await create(request)
+    const agent = attachModel(harness.addAgent(result.sessionId, cwd, 'standard'))
+    agent.session.header.agentPreset = request.agentPreset
+    harness.sessions.get(agent.id).agentPreset = request.agentPreset
+    announce(agent)
+    return result
+  }
+  const butlerId = await harness.service.ensureButler()
+  const butler = harness.agents.get(butlerId)!
+  assert.deepEqual(butler.model.current(), {
+    provider: 'butler',
+    model: 'provider-model',
+  })
+  assert.deepEqual(modelCalls.get(butlerId), [{
+    provider: 'butler',
+    model: 'provider-model',
+  }])
+  assert.equal(await harness.service.ensureButler(), butlerId)
+  assert.deepEqual(modelCalls.get(butlerId), [{
+    provider: 'butler',
+    model: 'provider-model',
+  }])
+})
+
+async function bootOwnership() {
+  const booted = await boot({ blockerWake: { enabled: false } })
+  const { harness } = booted
+  const cwd = await realpath(booted.cwd)
+  const { butlerId, butler } = await withButler(harness, cwd)
+  const second = harness.addAgent('ownership-butler-b', cwd, 'superagent-butler')
+  const own = harness.addAgent('ownership-worker-a', cwd)
+  const foreign = harness.addAgent('ownership-worker-b', cwd)
+  const manual = harness.addAgent('ownership-manual', cwd)
+  await harness.service.listSessions(true)
+  const ownDispatch = await harness.service.dispatchExecute(
+    { kind: 'reuse', sessionId: own.id, reason: '归属隔离测试' }, '自己的任务', butlerId,
+  )
+  const foreignDispatch = await harness.service.dispatchExecute(
+    { kind: 'reuse', sessionId: foreign.id, reason: '归属隔离测试' }, '其他管家的任务', second.id,
+  )
+  assert.equal(ownDispatch.kind, 'reuse', JSON.stringify(ownDispatch))
+  assert.equal(foreignDispatch.kind, 'reuse', JSON.stringify(foreignDispatch))
+  return { harness, cwd, butlerId, butler, second, own, foreign, manual, ownDispatch, foreignDispatch }
+}
+
+function assertOwnershipDenied(result: any, reason = 'worker_not_owned') {
+  assert.equal(result.reason ?? result.error, reason, JSON.stringify(result))
+  assert.notEqual(result.ok, true)
+}
+
+test('worker owner 从最新带 owner 历史推导，完成和失败后保留，纯手动历史仍未分配', async () => {
+  const { harness, cwd } = await boot()
+  const { butlerId } = await withButler(harness, cwd)
+  const second = harness.addAgent('history-butler-b', cwd, 'superagent-butler')
+  const worker = harness.addAgent('history-worker', cwd)
+  const manual = harness.addAgent('history-manual', cwd)
+  await harness.service.listSessions(true)
+  const records = [
+    workerDispatch('history-newer', { targetSessionId: worker.id, fromButlerSessionId: second.id, status: 'failed', createdAt: 30 }),
+    workerDispatch('history-old', { targetSessionId: worker.id, fromButlerSessionId: butlerId, status: 'completed', createdAt: 10 }),
+    workerDispatch('history-no-owner', { targetSessionId: worker.id, fromButlerSessionId: undefined, status: 'completed', createdAt: 40 }),
+    workerDispatch('history-manual-record', { targetSessionId: manual.id, fromButlerSessionId: undefined, status: 'failed', createdAt: 50 }),
+  ]
+  for (const record of records) await harness.service.store.putDispatch(record)
+  assert.equal(harness.service.workerOwner(worker.id), second.id)
+  assert.equal(harness.service.canManageWorker(second.id, worker.id), true)
+  assert.equal(harness.service.canManageWorker(butlerId, worker.id), false)
+  assert.equal(harness.service.workerOwner(manual.id), undefined)
+  assert.equal(harness.service.workerOwner('missing-worker'), undefined)
+  assert.equal(harness.service.canManageWorker(second.id, manual.id), false)
+  assert.equal(harness.service.canManageWorker(second.id, second.id), false)
+  const before = structuredClone(harness.service.store.listDispatches())
+  assert.deepEqual((await harness.service.snapshot(second.id)).sessions.map(item => item.sessionId).sort(), [second.id, worker.id].sort())
+  assert.deepEqual(harness.service.store.listDispatches(), before, '读取旧历史保持记录内容')
+})
+
+test('reuse 显式首次派发未归属 worker 后归属 caller，另一管家派发被拒且没有副作用', async () => {
+  const { harness, butlerId, second, manual } = await bootOwnership()
+  const { service } = harness
+  assert.equal(service.workerOwner(manual.id), undefined)
+  const started = await service.dispatchExecute(
+    { kind: 'reuse', sessionId: manual.id, reason: '显式首次派发' }, '接管这项任务', butlerId,
+  )
+  assert.equal(started.kind, 'reuse', JSON.stringify(started))
+  assert.equal(service.workerOwner(manual.id), butlerId)
+  const before = structuredClone({
+    dispatches: service.store.listDispatches(),
+    threads: service.store.listThreads(),
+    prompts: harness.prompts,
+  })
+  assertOwnershipDenied(await service.dispatchExecute(
+    { kind: 'reuse', sessionId: manual.id, reason: '尝试越权' }, '改成其他任务', second.id,
+  ))
+  assert.deepEqual({
+    dispatches: service.store.listDispatches(),
+    threads: service.store.listThreads(),
+    prompts: harness.prompts,
+  }, before)
+  assert.equal((await service.markDispatch(started.dispatchId, 'failed', '结束任务', 'butler-chat', butlerId)).ok, true)
+  assert.equal(service.workerOwner(manual.id), butlerId)
+  const resumed = await service.dispatchExecute(
+    { kind: 'reuse', sessionId: manual.id, reason: '自己的 worker 继续' }, '再次执行', butlerId,
+  )
+  assert.equal(resumed.kind, 'reuse', JSON.stringify(resumed))
+  assert.equal((await service.markDispatch(resumed.dispatchId, 'completed', undefined, 'butler-chat', butlerId)).ok, true)
+  assert.equal(service.workerOwner(manual.id), butlerId)
+})
+
+test('管家路由候选只包含自己 worker，显式文本也不会把手动和他人 worker 加入候选', async () => {
+  const { harness, cwd, butlerId, butler, second, own, foreign, manual } = await bootOwnership()
+  const { service } = harness
+  for (const text of ['检查代码', `继续 ${foreign.id}`, `继续 ${manual.id}`]) {
+    const result = await service.dispatchCandidates(text, undefined, cwd, butlerId)
+    assert.deepEqual(result.candidates.map((item: any) => item.sessionId), [own.id], text)
+  }
+  const tool = createButlerTools(service).find(item => item.name === 'butler_dispatch')!
+  const candidates = await tool.execute({ text: '检查代码', cwd }, { agent: butler })
+  assert.deepEqual(candidates.candidates.map((item: any) => item.sessionId), [own.id])
+  const other = await service.dispatchCandidates('检查代码', undefined, cwd, second.id)
+  assert.deepEqual(other.candidates.map((item: any) => item.sessionId), [foreign.id])
+  const global = await service.dispatchCandidates('检查代码', undefined, cwd)
+  assert.ok(global.candidates.some((item: any) => item.sessionId === manual.id))
+})
+
+test('新派发背景 relatedSessionIds 校验全部 worker，拒绝发生在建会话和读取背景之前', async () => {
+  const { harness, cwd, butlerId, second, own, foreign, manual } = await bootOwnership()
+  const { service } = harness
+  const projectKey = service.ensureProjectForCwd(cwd).key
+  const readIds: string[] = []
+  const readDigest = service.source.readDigest.bind(service.source)
+  service.source.readDigest = async (id: string) => {
+    readIds.push(id)
+    return readDigest(id)
+  }
+  const before = structuredClone({
+    sessions: [...harness.sessions.keys()],
+    dispatches: service.store.listDispatches(),
+    threads: service.store.listThreads(),
+    prompts: harness.prompts,
+  })
+  for (const relatedSessionIds of [[foreign.id], [manual.id], [own.id, own.id, foreign.id]]) {
+    assertOwnershipDenied(await service.dispatchExecute(
+      { kind: 'new', cwd, projectKey, reason: '读取相关背景', relatedSessionIds },
+      '创建任务', butlerId,
+    ))
+    assert.deepEqual(readIds, [])
+    assert.deepEqual({
+      sessions: [...harness.sessions.keys()],
+      dispatches: service.store.listDispatches(),
+      threads: service.store.listThreads(),
+      prompts: harness.prompts,
+    }, before)
+  }
+  await service.snapshot(butlerId)
+  await service.dispatchCandidates('先缓存路由候选', undefined, cwd, butlerId)
+  const result = await service.dispatchExecute(
+    { kind: 'new', cwd, projectKey, reason: '使用自己的背景', relatedSessionIds: [own.id] },
+    '创建任务', butlerId,
+  )
+  assert.equal(result.kind, 'reuse', JSON.stringify(result))
+  assert.deepEqual(readIds, [own.id])
+  assert.equal(service.workerOwner(result.sessionId), butlerId)
+  assert.ok((await service.snapshot(butlerId)).sessions.some(item => item.sessionId === result.sessionId))
+  assert.ok(!(await service.snapshot(second.id)).sessions.some(item => item.sessionId === result.sessionId))
+})
+
+test('snapshot、状态、收件箱和审计按 caller 过滤，旧记录的关联 id 也遵守归属', async () => {
+  const { harness, butlerId, butler, second, own, foreign, manual, ownDispatch, foreignDispatch } = await bootOwnership()
+  const { service } = harness
+  const at = Date.now()
+  const cases = [
+    { worker: own, dispatchId: ownDispatch.dispatchId },
+    { worker: foreign, dispatchId: foreignDispatch.dispatchId },
+    { worker: manual, dispatchId: 'manual-legacy-dispatch' },
+  ]
+  await service.store.putDispatch(workerDispatch('manual-legacy-dispatch', {
+    targetSessionId: manual.id, fromButlerSessionId: undefined, createdAt: at, status: 'completed',
+  }))
+  for (const { worker, dispatchId } of cases) {
+    await service.store.putBlocker(approvalBlocker(`open-${worker.id}`, worker.id, {
+      kind: 'question', relatedApprovalId: undefined, relatedCallId: `question-${worker.id}`,
+      summary: `卡点 ${worker.id}`,
+    }))
+    await service.store.putBlocker(approvalBlocker(`resolved-${worker.id}`, worker.id, {
+      status: 'resolved', resolvedAt: at,
+    }))
+    await service.store.putPlan({
+      id: `plan-${worker.id}`, sessionId: worker.id, dispatchId,
+      title: `方案 ${worker.id}`, markdown: '执行方案', scope: { items: [] },
+      status: 'pending_review', submittedAt: at, source: 'butler_submit_plan',
+    })
+    await service.store.putApproval({
+      id: `approval-${worker.id}`, sessionId: worker.id, toolName: 'bash',
+      argsSummary: worker.id, risk: 'high', status: 'pending', createdAt: at,
+    })
+    await service.store.appendAudit({
+      sessionId: worker.id, kind: 'dispatch', action: `audit-${worker.id}`, dispatchId,
+    })
+    await service.store.savePendingQuestions([
+      ...service.store.listPendingQuestions(),
+      { callId: `question-${worker.id}`, sessionId: worker.id, questions: [{ id: 'q', question: worker.id }], at, needsUiAnswer: true },
+    ])
+  }
+  await service.store.appendAudit({ kind: 'dispatch', action: 'own-dispatch-reference', dispatchId: ownDispatch.dispatchId })
+  await service.store.appendAudit({ kind: 'blocker', action: 'foreign-blocker-reference', blockerId: `open-${foreign.id}` })
+  await service.store.appendAudit({ kind: 'recovery', action: 'global-only', note: foreign.id })
+  await service.store.saveProgressNotices(cases.map(({ worker, dispatchId }) => ({
+    id: `progress-${worker.id}`, at, sessionId: worker.id, kind: 'milestone' as const,
+    category: 'milestone' as const, severity: 'info' as const, title: worker.id,
+    signatures: [], dispatchId, status: 'open' as const, expiresAt: at + 60_000,
+  })))
+  harness.agents.delete(butlerId)
+  harness.agents.delete(second.id)
+  await service.injectButlerNotice('自己的待恢复文本', butlerId)
+  await service.injectButlerNotice(`其他队列 ${foreign.id}`, second.id)
+  harness.agents.set(butlerId, butler)
+  const snapshot = await service.snapshot(butlerId)
+  assert.equal(snapshot.butler.sessionId, butlerId)
+  assert.deepEqual(snapshot.sessions.map(item => item.sessionId).sort(), [butlerId, own.id].sort())
+  for (const rows of [
+    snapshot.blockers, snapshot.blockerNotices, snapshot.plans, snapshot.approvals,
+    snapshot.progressNotices, snapshot.resolvedBlockers, snapshot.pendingQuestions!,
+  ]) assert.deepEqual(rows.map(item => item.sessionId), [own.id])
+  assert.ok(snapshot.dispatches.every(item => item.targetSessionId === own.id))
+  assert.deepEqual(snapshot.activeWorkers.map(item => item.sessionId), [own.id])
+  assert.ok(snapshot.threads?.every(item => item.participantSessionIds.every(id => id === own.id)))
+  assert.deepEqual(snapshot.pendingNotices?.map(item => item.targetButlerId), [butlerId])
+  assert.ok(snapshot.audit.some(item => item.action === `audit-${own.id}`))
+  assert.ok(snapshot.audit.every(item => !item.sessionId || item.sessionId === own.id || item.sessionId === butlerId))
+  assert.ok(snapshot.audit.every(item => item.action !== 'foreign-blocker-reference' && item.action !== 'global-only'))
+  assert.doesNotMatch(JSON.stringify(snapshot), new RegExp(`${foreign.id}|${manual.id}`))
+  const tools = createButlerTools(service)
+  for (const name of ['butler_status', 'butler_inbox', 'butler_audit', 'butler_thread']) {
+    const result = await tools.find(item => item.name === name)!.execute(
+      name === 'butler_thread' ? { action: 'list' } : {}, { agent: butler },
+    )
+    assert.doesNotMatch(JSON.stringify(result), new RegExp(`${foreign.id}|${manual.id}`), name)
+  }
+  const status = await tools.find(item => item.name === 'butler_status')!.execute({ sessionId: foreign.id }, { agent: butler })
+  const audit = await tools.find(item => item.name === 'butler_audit')!.execute({ sessionId: foreign.id }, { agent: butler })
+  assert.deepEqual(status.sessions, [])
+  assert.deepEqual(audit.entries, [])
+  const global = await service.snapshot()
+  assert.ok(global.sessions.some(item => item.sessionId === manual.id))
+  assert.ok(global.audit.some(item => item.action === 'global-only'))
+  assert.equal(global.pendingNotices?.length, 2)
+})
+
+test('工具入口读取和发送校验 owner，拒绝时不会 observe 或 prompt 他人和手动 worker', async () => {
+  const { harness, butler, own, foreign, manual } = await bootOwnership()
+  const { service } = harness
+  const tools = createButlerTools(service)
+  const read = tools.find(item => item.name === 'butler_session_read')!
+  const send = tools.find(item => item.name === 'butler_send')!
+  const observed: string[] = []
+  const observe = service.source.observe.bind(service.source)
+  service.source.observe = async id => {
+    observed.push(id)
+    return observe(id)
+  }
+  const before = harness.prompts.length
+  for (const worker of [foreign, manual]) {
+    for (const mode of ['digest', 'events']) {
+      assertOwnershipDenied(await read.execute({ sessionId: worker.id, mode }, { agent: butler }))
+    }
+    assertOwnershipDenied(await send.execute({ sessionId: worker.id, text: '越权指令' }, { agent: butler }))
+  }
+  assert.deepEqual(observed, [])
+  assert.equal(harness.prompts.length, before)
+  const ownRead = await read.execute({ sessionId: own.id, mode: 'events' }, { agent: butler })
+  assert.equal(ownRead.sessionId, own.id)
+  assert.deepEqual(observed, [own.id])
+  assert.equal((await send.execute({ sessionId: own.id, text: '自己的指令' }, { agent: butler })).ok, true)
+  assert.equal(harness.prompts.at(-1)?.sessionId, own.id)
+})
+
+test('service mutations 传 caller 均强检，拒绝自己的 dispatch 改派到外人 worker', async () => {
+  const { harness, butlerId, butler, second, own, foreign, manual, ownDispatch, foreignDispatch } = await bootOwnership()
+  const { service } = harness
+  await service.store.putBlocker(approvalBlocker('foreign-stall', foreign.id, {
+    kind: 'stall', relatedApprovalId: undefined,
+  }))
+  const project = service.store.getSession(own.id)!.projectKey!
+  const before = structuredClone({
+    dispatches: service.store.listDispatches(), threads: service.store.listThreads(),
+    blockers: service.store.listBlockers(), plans: service.store.listPlans(),
+    projects: service.store.listProjects(), prompts: harness.prompts,
+  })
+  const calls = [
+    () => service.markDispatch(foreignDispatch.dispatchId, 'completed', '用户确认', 'user', butlerId),
+    () => service.markDispatch(ownDispatch.dispatchId, 'failed', '用户确认', 'butler-chat', second.id),
+    () => service.reassign(foreignDispatch.dispatchId, own.id, butlerId),
+    () => service.reassign(ownDispatch.dispatchId, foreign.id, butlerId),
+    () => service.resolveBlocker('foreign-stall', 'retry', '继续', 'user', butlerId),
+    () => service.resolveBlocker('foreign-stall', 'dismiss', undefined, 'butler-chat', butlerId),
+    () => service.closeThread(service.store.getDispatch(foreignDispatch.dispatchId)!.threadId!, 'done', 'user', butlerId),
+  ]
+  for (const call of calls) {
+    assertOwnershipDenied(await call())
+    assert.deepEqual({
+      dispatches: service.store.listDispatches(), threads: service.store.listThreads(),
+      blockers: service.store.listBlockers(), plans: service.store.listPlans(),
+      projects: service.store.listProjects(), prompts: harness.prompts,
+    }, before)
+  }
+  const tools = createButlerTools(service)
+  for (const [name, args, reason] of [
+    ['butler_reassign', { dispatchId: ownDispatch.dispatchId, targetSessionId: foreign.id }, 'worker_not_owned'],
+    ['butler_dispatch_mark', { dispatchId: foreignDispatch.dispatchId, outcome: 'completed' }, 'worker_not_owned'],
+    ['butler_resolve', { blockerId: 'foreign-stall', action: 'dismiss' }, 'worker_not_owned'],
+    ['butler_thread', { action: 'close', threadId: service.store.getDispatch(foreignDispatch.dispatchId)!.threadId, outcome: 'done' }, 'worker_not_owned'],
+  ] as const) {
+    assertOwnershipDenied(await tools.find(item => item.name === name)!.execute(args, { agent: butler }), reason)
+  }
+  assert.equal((await service.handleAction('blocker_action', { blockerId: 'foreign-stall', action: 'dismiss' })).ok, true)
+  assert.equal((await service.handleAction('dispatch_mark', { dispatchId: foreignDispatch.dispatchId, outcome: 'completed' })).ok, true)
+  assert.equal((await service.handleAction('project_mode', { projectKey: project, mode: 'gate_confirm' })).ok, true)
+  assert.equal(service.workerOwner(foreign.id), second.id)
+})
+
+test('自己的 blocker 指向他人的 dispatch、plan、approval 或 question 时拒绝间接处理', async () => {
+  const { harness, butlerId, own, foreign, foreignDispatch } = await bootOwnership()
+  const { service } = harness
+  await service.store.putPlan({
+    id: 'linked-foreign-plan', sessionId: foreign.id, dispatchId: foreignDispatch.dispatchId,
+    title: '外人的计划', markdown: '执行计划', scope: { items: [] },
+    status: 'pending_review', submittedAt: Date.now(), source: 'butler_submit_plan',
+  })
+  await service.store.putApproval({
+    id: 'linked-foreign-approval', sessionId: foreign.id, toolName: 'bash',
+    argsSummary: '外人的审批', risk: 'high', status: 'pending', createdAt: Date.now(),
+  })
+  await service.store.savePendingQuestions([{
+    callId: 'linked-foreign-question', sessionId: foreign.id,
+    questions: [{ id: 'q', question: '外人的提问' }], at: Date.now(),
+  }])
+  const blockers = [
+    approvalBlocker('linked-dispatch', own.id, {
+      kind: 'settle_suggest', relatedApprovalId: undefined,
+      evidence: { dispatchId: foreignDispatch.dispatchId },
+    }),
+    approvalBlocker('linked-plan', own.id, {
+      kind: 'plan_review', relatedApprovalId: undefined, relatedPlanId: 'linked-foreign-plan',
+    }),
+    approvalBlocker('linked-approval', own.id, { relatedApprovalId: 'linked-foreign-approval' }),
+    approvalBlocker('linked-question', own.id, {
+      kind: 'question', relatedApprovalId: undefined, relatedCallId: 'linked-foreign-question',
+    }),
+  ]
+  for (const blocker of blockers) await service.store.putBlocker(blocker)
+  const before = structuredClone({
+    blockers: service.store.listBlockers(), dispatches: service.store.listDispatches(),
+    plans: service.store.listPlans(), approvals: service.store.listApprovals(),
+    questions: service.store.listPendingQuestions(), prompts: harness.prompts,
+  })
+  for (const blocker of blockers) {
+    for (const action of ['approve', 'dismiss'] as const) {
+      assertOwnershipDenied(await service.resolveBlocker(blocker.id, action, '用户确认', 'butler-chat', butlerId))
+    }
+    assert.ok(!(await service.snapshot(butlerId)).blockers.some(item => item.id === blocker.id))
+  }
+  assert.deepEqual({
+    blockers: service.store.listBlockers(), dispatches: service.store.listDispatches(),
+    plans: service.store.listPlans(), approvals: service.store.listApprovals(),
+    questions: service.store.listPendingQuestions(), prompts: harness.prompts,
+  }, before)
+  assert.equal(service.store.getDispatch(foreignDispatch.dispatchId)?.status, 'accepted')
+})
+
+test('历史混 owner thread 内标记自己的 dispatch 完成时保留外人卡点和未销账 thread', async () => {
+  const { harness, butlerId, own, foreign, ownDispatch, foreignDispatch } = await bootOwnership()
+  const { service } = harness
+  const at = Date.now()
+  const threadId = 'legacy-mixed-thread'
+  await service.store.putThread({
+    id: threadId, title: '历史混合归属任务', state: 'active',
+    participantSessionIds: [own.id, foreign.id],
+    dispatchIds: [ownDispatch.dispatchId, foreignDispatch.dispatchId],
+    createdAt: at, lastEventAt: at,
+  })
+  await service.store.putDispatch({ ...service.store.getDispatch(ownDispatch.dispatchId)!, threadId })
+  await service.store.putDispatch({
+    ...service.store.getDispatch(foreignDispatch.dispatchId)!, threadId, status: 'completed',
+  })
+  const foreignBlocker = approvalBlocker('legacy-foreign-stall', foreign.id, {
+    kind: 'stall', relatedApprovalId: undefined, threadId,
+  })
+  await service.store.putBlocker(foreignBlocker)
+  const before = structuredClone(foreignBlocker)
+  const result = await service.markDispatch(
+    ownDispatch.dispatchId, 'completed', '用户确认自己的任务完成', 'butler-chat', butlerId,
+  )
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(service.store.getDispatch(ownDispatch.dispatchId)?.status, 'completed')
+  assert.equal(service.store.getThread(threadId)?.state, 'waiting_human')
+  assert.equal(service.store.getThread(threadId)?.closedAt, undefined)
+  assert.deepEqual(service.store.getBlocker(foreignBlocker.id), before)
+  assert.ok(!service.store.listAudit().some(item => item.threadId === threadId && item.action === 'thread_done'))
+})
+
+test('自己的 worker 可改派、处理卡点和收尾，混 owner 的历史 thread 不能查看或销账', async () => {
+  const { harness, cwd, butlerId, own, foreign, ownDispatch, foreignDispatch } = await bootOwnership()
+  const { service } = harness
+  const target = harness.addAgent('ownership-target', cwd)
+  await service.listSessions(true)
+  await seedWorkerOwner(harness, target.id, butlerId)
+  const moved = await service.reassign(ownDispatch.dispatchId, target.id, butlerId)
+  assert.equal(moved.ok, true, JSON.stringify(moved))
+  const current = service.store.currentDispatch(target.id)!
+  assert.ok(current)
+  assert.equal(service.workerOwner(target.id), butlerId)
+  await service.store.putBlocker(approvalBlocker('own-stall', target.id, {
+    kind: 'stall', relatedApprovalId: undefined,
+  }))
+  assert.equal((await service.resolveBlocker('own-stall', 'retry', '继续', 'butler-chat', butlerId)).ok, true)
+  assert.equal(service.store.getBlocker('own-stall')?.status, 'resolved')
+  assert.equal((await service.markDispatch(current.id, 'failed', '用户放弃', 'butler-chat', butlerId)).ok, true)
+  assert.equal((await service.closeThread(current.threadId!, 'abandoned', 'butler', butlerId)).ok, true)
+
+  await service.store.putDispatch({ ...service.store.getDispatch(foreignDispatch.dispatchId)!, status: 'completed' })
+  const thread = {
+    id: 'mixed-owner-thread', title: '历史混合归属', state: 'waiting_human' as const,
+    participantSessionIds: [own.id, foreign.id],
+    dispatchIds: [ownDispatch.dispatchId, foreignDispatch.dispatchId],
+    createdAt: Date.now(), lastEventAt: Date.now(),
+  }
+  await service.store.putThread(thread)
+  await service.store.putBlocker(approvalBlocker('mixed-owner-blocker', foreign.id, {
+    kind: 'stall', relatedApprovalId: undefined, threadId: thread.id,
+  }))
+  const before = structuredClone(service.store.getThread(thread.id))
+  assertOwnershipDenied(await service.closeThread(thread.id, 'done', 'butler', butlerId))
+  assert.deepEqual(service.store.getThread(thread.id), before)
+  assert.equal(service.store.getBlocker('mixed-owner-blocker')?.status, 'open')
+  assert.ok(!service.listThreadsView(butlerId).threads.some((item: any) => item.threadId === thread.id))
+  assert.ok(!(await service.snapshot(butlerId)).threads?.some(item => item.id === thread.id))
+  assert.equal((await service.closeThread(thread.id, 'done', 'user')).ok, true)
+})
+
+test('thread 派发都属于自己但 participant 含其他或未归属 worker 时拒绝查看和销账', async () => {
+  const { harness, butlerId, own, foreign, manual, ownDispatch } = await bootOwnership()
+  const { service } = harness
+  await service.store.putDispatch({
+    ...service.store.getDispatch(ownDispatch.dispatchId)!, status: 'completed',
+  })
+  for (const participant of [foreign, manual]) {
+    const thread = {
+      id: `participant-thread-${participant.id}`, title: '旧参与会话混入',
+      state: 'waiting_human' as const, participantSessionIds: [own.id, participant.id],
+      dispatchIds: [ownDispatch.dispatchId], createdAt: Date.now(), lastEventAt: Date.now(),
+    }
+    await service.store.putThread(thread)
+    const before = structuredClone(thread)
+    assertOwnershipDenied(await service.closeThread(thread.id, 'done', 'butler', butlerId))
+    assert.deepEqual(service.store.getThread(thread.id), before)
+    assert.ok(!service.listThreadsView(butlerId).threads.some((item: any) => item.threadId === thread.id))
+    assert.ok(!(await service.snapshot(butlerId)).threads?.some(item => item.id === thread.id))
+  }
+})
+
+test('改派历史 relatedSessionIds 校验全部归属，拒绝外人背景读取，自己的背景仍可使用', async () => {
+  const { harness, cwd, butlerId, own, foreign, manual, ownDispatch } = await bootOwnership()
+  const { service } = harness
+  const target = harness.addAgent('related-reassign-target', cwd)
+  await service.listSessions(true)
+  await seedWorkerOwner(harness, target.id, butlerId)
+  const reads: string[] = []
+  const readDigest = service.source.readDigest.bind(service.source)
+  service.source.readDigest = async id => {
+    reads.push(id)
+    return readDigest(id)
+  }
+  for (const relatedSessionIds of [[foreign.id], [manual.id], [own.id, own.id, foreign.id]]) {
+    await service.store.putDispatch({
+      ...service.store.getDispatch(ownDispatch.dispatchId)!, relatedSessionIds,
+    })
+    const before = structuredClone({
+      dispatches: service.store.listDispatches(), threads: service.store.listThreads(),
+      prompts: harness.prompts,
+    })
+    assertOwnershipDenied(await service.reassign(ownDispatch.dispatchId, target.id, butlerId))
+    assert.deepEqual(reads, [])
+    assert.deepEqual({
+      dispatches: service.store.listDispatches(), threads: service.store.listThreads(),
+      prompts: harness.prompts,
+    }, before)
+  }
+  await service.store.putDispatch({
+    ...service.store.getDispatch(ownDispatch.dispatchId)!, relatedSessionIds: [own.id],
+  })
+  const moved = await service.reassign(ownDispatch.dispatchId, target.id, butlerId)
+  assert.equal(moved.ok, true, JSON.stringify(moved))
+  assert.deepEqual(reads, [own.id])
+})
+
+test('管家模式切换的计划落盘失败可重试，继续只处理自己的计划', async () => {
+  const { harness, butlerId, own, foreign } = await bootOwnership()
+  const { service } = harness
+  const projectKey = service.store.getSession(own.id)!.projectKey!
+  const args = {
+    title: '修改源码', plan: '修改文件',
+    scope: { items: [{ id: 'P1', description: '修改源码', paths: ['src/**'] }] },
+  }
+  const ownPlan = await service.submitPlan(own, args)
+  const foreignPlan = await service.submitPlan(foreign, args)
+  assert.equal(ownPlan.status, 'pending_review')
+  assert.equal(foreignPlan.status, 'pending_review')
+  const putPlan = service.store.putPlan.bind(service.store)
+  let failOnce = true
+  service.store.putPlan = async plan => {
+    if (failOnce && plan.id === ownPlan.planId && plan.status === 'cancelled') {
+      failOnce = false
+      throw new Error('模拟计划落盘失败')
+    }
+    await putPlan(plan)
+  }
+  await assert.rejects(service.setMode(projectKey, 'gate_confirm', butlerId), /模拟计划落盘失败/)
+  assert.equal(service.store.getPlan(ownPlan.planId)?.status, 'pending_review')
+  assert.equal(service.store.getPlan(foreignPlan.planId)?.status, 'pending_review')
+  assert.equal(service.store.getProject(projectKey)?.butlerModes?.[butlerId], 'gate_confirm')
+  assert.equal((await service.setMode(projectKey, 'gate_confirm', butlerId)).ok, true)
+  assert.equal(service.store.getPlan(ownPlan.planId)?.status, 'cancelled')
+  assert.equal(service.store.getPlan(foreignPlan.planId)?.status, 'pending_review')
+})
+
+test('共享项目 per-butler 模式只取消自己 pending plan，门禁和未来派发按 owner 生效', async () => {
+  const { harness, cwd, butlerId, butler, second, own, foreign, manual } = await bootOwnership()
+  const { service } = harness
+  const projectKey = service.store.getSession(own.id)!.projectKey!
+  const planArgs = {
+    title: '修改源码', plan: '修改 src/a.ts',
+    scope: { items: [{ id: 'P1', description: '修改源码', paths: ['src/**'] }] },
+  }
+  const ownPlan = await service.submitPlan(own, planArgs)
+  const foreignPlan = await service.submitPlan(foreign, planArgs)
+  assert.equal(ownPlan.status, 'pending_review')
+  assert.equal(foreignPlan.status, 'pending_review')
+  const writeArgs = { file_path: path.join(cwd, 'src/a.ts'), content: 'changed' }
+  assert.equal((await harness.gate(own, 'write', writeArgs)).kind, 'deny')
+  assert.equal((await harness.gate(foreign, 'write', writeArgs)).kind, 'deny')
+  assert.deepEqual(await harness.gate(manual, 'write', writeArgs), { kind: 'allow' })
+  const beforePrompts = harness.prompts.length
+  const modeTool = createButlerTools(service).find(item => item.name === 'butler_mode')!
+  assert.equal((await modeTool.execute({ projectKey, mode: 'gate_confirm' }, { agent: butler })).ok, true)
+  assert.equal(service.store.getPlan(ownPlan.planId)?.status, 'cancelled')
+  assert.equal(service.store.getPlan(foreignPlan.planId)?.status, 'pending_review')
+  assert.deepEqual(await harness.gate(own, 'write', writeArgs), { kind: 'allow' })
+  assert.equal((await harness.gate(foreign, 'write', writeArgs)).kind, 'deny')
+  assert.deepEqual(await harness.gate(manual, 'write', writeArgs), { kind: 'allow' })
+  assert.ok(harness.prompts.slice(beforePrompts).every(item => item.sessionId === own.id))
+  assert.equal(service.store.getProject(projectKey)?.mode, 'plan_review')
+  assert.deepEqual(service.store.getProject(projectKey)?.butlerModes, { [butlerId]: 'gate_confirm' })
+  const scoped = await service.snapshot(butlerId)
+  const scopedProject = scoped.projects.find(item => item.key === projectKey)!
+  assert.equal(scopedProject.mode, 'gate_confirm')
+  assert.equal(Object.hasOwn(scopedProject, 'butlerModes'), false)
+  assert.equal((await service.snapshot(second.id)).projects.find(item => item.key === projectKey)?.mode, 'plan_review')
+  const global = await service.snapshot()
+  assert.equal(global.sessions.find(item => item.sessionId === own.id)?.mode, 'gate_confirm')
+  assert.equal(global.sessions.find(item => item.sessionId === foreign.id)?.mode, 'plan_review')
+  assert.equal(global.sessions.find(item => item.sessionId === manual.id)?.mode, 'plan_review')
+  const future = await service.dispatchExecute(
+    { kind: 'new', cwd, projectKey, reason: '沿用自己的项目模式' }, '未来任务', butlerId,
+  )
+  assert.equal(future.kind, 'reuse', JSON.stringify(future))
+  assert.equal(service.store.getDispatch(future.dispatchId)?.modeAtDispatch, 'gate_confirm')
+  const futureWorker = harness.addAgent(future.sessionId, cwd)
+  assert.equal((await service.submitPlan(futureWorker, planArgs)).status, 'not_required')
+  assert.deepEqual(await harness.gate(futureWorker, 'write', writeArgs), { kind: 'allow' })
+
+  // 全局切到相同的基础模式也要清除覆盖。
+  assert.equal((await service.setMode(projectKey, 'plan_review')).ok, true)
+  assert.equal(service.store.getProject(projectKey)?.butlerModes, undefined)
+  assert.equal((await harness.gate(own, 'write', writeArgs)).kind, 'deny')
+  assert.equal((await harness.gate(foreign, 'write', writeArgs)).kind, 'deny')
+  const nextOwnPlan = await service.submitPlan(own, planArgs)
+  assert.equal(nextOwnPlan.status, 'pending_review')
+  assert.equal((await service.setMode(projectKey, 'gate_confirm', butlerId)).ok, true)
+  assert.equal(service.store.getPlan(nextOwnPlan.planId)?.status, 'cancelled')
+  assert.equal(service.store.getPlan(foreignPlan.planId)?.status, 'pending_review')
+  assert.equal((await service.handleAction('project_mode', { projectKey, mode: 'gate_confirm' })).ok, true)
+  assert.equal(service.store.getProject(projectKey)?.butlerModes, undefined)
+  assert.equal(service.store.getProject(projectKey)?.mode, 'gate_confirm')
+  assert.equal(service.store.getPlan(foreignPlan.planId)?.status, 'cancelled')
+  for (const worker of [own, foreign, futureWorker, manual]) {
+    assert.deepEqual(await harness.gate(worker, 'write', writeArgs), { kind: 'allow' })
+  }
+})
+
+test('A/B 并发切共享项目模式保留两个 owner 覆盖，全局切模式清除覆盖', async () => {
+  const { harness, butlerId, second, own, foreign } = await bootOwnership()
+  const { service } = harness
+  const projectKey = service.store.getSession(own.id)!.projectKey!
+  const results = await Promise.all([
+    service.setMode(projectKey, 'gate_confirm', butlerId),
+    service.setMode(projectKey, 'gate_confirm', second.id),
+  ])
+  assert.deepEqual(results.map(result => result.ok), [true, true])
+  assert.deepEqual(service.store.getProject(projectKey)?.butlerModes, {
+    [butlerId]: 'gate_confirm', [second.id]: 'gate_confirm',
+  })
+  assert.equal(service.store.getProject(projectKey)?.mode, 'plan_review')
+  const snapshot = await service.snapshot()
+  for (const worker of [own, foreign]) {
+    assert.equal(snapshot.sessions.find(item => item.sessionId === worker.id)?.mode, 'gate_confirm')
+  }
+  assert.equal((await service.setMode(projectKey, 'plan_review')).ok, true)
+  assert.equal(service.store.getProject(projectKey)?.butlerModes, undefined)
+  const reset = await service.snapshot()
+  for (const worker of [own, foreign]) {
+    assert.equal(reset.sessions.find(item => item.sessionId === worker.id)?.mode, 'plan_review')
+  }
+})
+
+test('per-butler 模式接受管家自己的工作区和历史 worker 项目，拒绝无归属项目', async () => {
+  const { harness, cwd } = await boot()
+  const { butlerId } = await withButler(harness, cwd)
+  await harness.service.listSessions(true)
+  const { service } = harness
+  const project = service.ensureProjectForCwd(cwd)
+  assert.equal((await service.setMode(project.key, 'gate_confirm', butlerId)).ok, true)
+  const remoteCwd = path.join(cwd, 'other-project')
+  await mkdir(remoteCwd)
+  const manual = harness.addAgent('mode-manual', remoteCwd)
+  await harness.service.listSessions(true)
+  const otherProject = service.ensureProjectForCwd(remoteCwd)
+  const before = structuredClone(service.store.getProject(otherProject.key))
+  assertOwnershipDenied(await service.setMode(otherProject.key, 'gate_confirm', butlerId), 'project_not_owned')
+  assertOwnershipDenied(await service.setMode(otherProject.key, 'plan_review', butlerId), 'project_not_owned')
+  assert.deepEqual(service.store.getProject(otherProject.key), before)
+  await seedWorkerOwner(harness, manual.id, butlerId)
+  assert.equal((await service.setMode(otherProject.key, 'gate_confirm', butlerId)).ok, true)
+  assert.equal(service.store.getProject(otherProject.key)?.butlerModes?.[butlerId], 'gate_confirm')
+  assert.equal((await service.setMode(otherProject.key, 'plan_review')).ok, true)
+  assert.equal(service.store.getProject(otherProject.key)?.butlerModes, undefined)
+})
+
+test('通知从 worker 历史推导 owner，错误显式 owner 和无归属通知均不投递或排队', async () => {
+  const { harness, butlerId, butler, second, own, foreign, manual, ownDispatch } = await bootOwnership()
+  const { service } = harness
+  await service.markDispatch(ownDispatch.dispatchId, 'completed', undefined, 'butler-chat', butlerId)
+  const payload = pendingItem(own.id, '已完成 worker 的卡点').payload as any
+  const delivered = await service.injectButlerNotice(payload)
+  assert.equal(delivered.delivered, true)
+  assert.equal(delivered.targets, 1)
+  assert.equal(butler.injected.length, 1)
+  assert.equal(second.injected.length, 0)
+  const before = butler.injected.length
+  for (const [notice, owner] of [
+    [payload, second.id],
+    [{ ...payload, butlerSessionId: second.id }, butlerId],
+    [pendingItem(foreign.id, '错误目标').payload, butlerId],
+    [pendingItem(manual.id, '手动通知').payload, undefined],
+    [pendingItem(manual.id, '手动通知指定管家').payload, butlerId],
+    ['旧无 owner 文本', undefined],
+  ] as const) {
+    assert.deepEqual(await service.injectButlerNotice(notice as any, owner), {
+      delivered: false, queued: false, targets: 0,
+    })
+  }
+  assert.equal(butler.injected.length, before)
+  assert.equal(second.injected.length, 0)
+  assert.equal(service.store.listPendingNotices().length, 0)
+})
+
+test('结构化 dispatchNotices 含其他或未归属 worker 时整条拒绝，自己的明细可以投递', async () => {
+  const { harness, butlerId, butler, second, own, foreign, manual } = await bootOwnership()
+  const { service } = harness
+  const payload = pendingItem(own.id, '派发结果明细').payload as any
+  const detail = (sessionId?: string): ButlerNotice => ({
+    id: `dispatch-detail-${sessionId ?? 'missing'}`, at: Date.now(), sessionId,
+    kind: 'progress', category: 'dispatch', severity: 'info', title: '派发结果', actions: [],
+  })
+  for (const details of [
+    [detail(foreign.id)], [detail(manual.id)], [detail()],
+    [detail(own.id), detail(foreign.id)],
+  ]) {
+    assert.deepEqual(await service.injectButlerNotice({
+      ...payload, source: { ...payload.source, dispatchNotices: details },
+    }, butlerId), { delivered: false, queued: false, targets: 0 })
+  }
+  assert.equal(butler.injected.length, 0)
+  assert.equal(second.injected.length, 0)
+  assert.equal(service.store.listPendingNotices().length, 0)
+  const result = await service.injectButlerNotice({
+    ...payload, source: { ...payload.source, dispatchNotices: [detail(own.id)] },
+  }, butlerId)
+  assert.equal(result.delivered, true)
+  assert.equal(butler.injected[0].source.dispatchNotices[0].sessionId, own.id)
+})
+
+test('flush 只恢复自己队列，丢弃旧广播和错归属结构化 payload，保留 owner 键纯文本', async () => {
+  const { harness, butlerId, butler, second, own, foreign, manual } = await bootOwnership()
+  const { service } = harness
+  const ownPayload = pendingItem(own.id, '自己的 worker 可以恢复', butlerId).payload
+  const oldSummary = {
+    text: '旧 summary 广播不应恢复',
+    source: {
+      kind: 'superagent-notice', form: 'notice', summary: '旧汇总',
+      notice: { id: 'old-summary', at: 1, kind: 'summary', category: 'restart', severity: 'info', title: '旧广播', actions: [] },
+    },
+  }
+  const mixedDetails = {
+    ...ownPayload,
+    text: '混 worker 明细不应恢复',
+    source: {
+      ...ownPayload.source,
+      dispatchNotices: [{ id: 'wrong-detail', at: 1, sessionId: foreign.id, kind: 'progress', category: 'dispatch', severity: 'info', title: '外人结果', actions: [] }],
+    },
+  }
+  const wrongOwnerKey = { text: '错误 owner 键不应恢复', butlerSessionId: second.id }
+  harness.agents.delete(butlerId)
+  harness.agents.delete(second.id)
+  await service.store.savePendingNotices([
+    { butlerSessionId: '*', payload: { text: '旧广播不应恢复' } },
+    pendingItem(foreign.id, '其他 owner 的正确队列', second.id),
+    pendingItem(foreign.id, '错归属 worker 不应恢复', butlerId),
+    pendingItem(manual.id, '无归属 worker 不应恢复', butlerId),
+    { butlerSessionId: butlerId, payload: oldSummary },
+    { butlerSessionId: butlerId, payload: mixedDetails },
+    { butlerSessionId: butlerId, payload: wrongOwnerKey },
+    { butlerSessionId: butlerId, payload: { text: '旧纯文本可以恢复' } },
+    { butlerSessionId: butlerId, payload: ownPayload },
+  ])
+  ;(service as any).pendingButlerNotices.clear()
+  await (service as any).restorePendingNotices()
+  assert.equal((service as any).pendingButlerNotices.has('*'), false)
+  assert.equal((service as any).pendingButlerNotices.get(butlerId).length, 2)
+  // 校验快照和 flush 对进程内遗留条目也执行相同的检查。
+  ;(service as any).pendingButlerNotices.set('*', [{ text: '旧内存广播不应恢复' }])
+  ;(service as any).pendingButlerNotices.get(butlerId).push(oldSummary, mixedDetails, wrongOwnerKey)
+  const pending = (await service.snapshot(butlerId)).pendingNotices
+  assert.equal(pending?.length, 1)
+  assert.equal(pending[0].count, 2)
+  assert.doesNotMatch(pending[0].sample!, /旧 summary|混 worker|错误 owner/)
+  const globalPending = (await service.snapshot()).pendingNotices!
+  assert.equal(globalPending.some(item => item.targetButlerId === '*'), false)
+  assert.equal(globalPending.find(item => item.targetButlerId === butlerId)?.count, 2)
+  harness.agents.set(butlerId, butler)
+  harness.emit('agent/created', { agent: butler, source: 'resume' })
+  assert.equal(butler.injected.length, 1)
+  const text = promptText(butler.injected[0])
+  assert.match(text, /旧纯文本可以恢复/)
+  assert.match(text, /自己的 worker 可以恢复/)
+  assert.doesNotMatch(text, /旧广播|旧内存广播|错归属|无归属|其他 owner|旧 summary|混 worker|错误 owner/)
+  assert.equal((service as any).pendingButlerNotices.has('*'), false)
+  assert.deepEqual(service.store.listPendingNotices().map(item => item.butlerSessionId), [second.id])
+  assert.equal((await service.snapshot(butlerId)).pendingNotices, undefined)
+  harness.agents.set(second.id, second)
+  harness.emit('agent/created', { agent: second, source: 'resume' })
+  assert.equal(second.injected.length, 1)
+  assert.match(promptText(second.injected[0]), /其他 owner 的正确队列/)
+  assert.doesNotMatch(promptText(second.injected[0]), /旧纯文本|自己的 worker|旧广播/)
+  assert.equal(service.store.listPendingNotices().length, 0)
+})
+
+test('重启汇总分 owner，离线 owner 原队列恢复，全局保留无归属手动卡点', async () => {
+  const { harness, butlerId, butler, second, own, foreign, manual } = await bootOwnership()
+  const { service } = harness
+  for (const worker of [own, foreign, manual]) {
+    await service.store.putBlocker(approvalBlocker(`restart-${worker.id}`, worker.id, {
+      kind: 'stall', relatedApprovalId: undefined, summary: `重启卡点 ${worker.id}`,
+      status: 'notified', reminderCount: 1,
+    }))
+  }
+  for (const dispatch of service.store.listDispatches()) {
+    await service.store.putDispatch({ ...dispatch, status: 'completed' })
+  }
+  harness.agents.delete(second.id)
+  await service.injectButlerNotice(`原 owner 离线提醒 ${foreign.id}`, second.id)
+  service.dispose()
+  butler.injected.length = 0
+  harness.service = await SuperagentService.create(harness.ctx, {
+    blockerWake: { enabled: false }, statusRefreshLimit: 0,
+  })
+  const restarted = harness.service
+  const ownSummary = butler.injected.map((message: any) =>
+    `${promptText(message)}\n${message.source?.notice?.detail ?? ''}`,
+  ).join('\n')
+  assert.match(ownSummary, new RegExp(own.id))
+  assert.doesNotMatch(ownSummary, new RegExp(`${foreign.id}|${manual.id}`))
+  assert.ok(restarted.store.listPendingNotices().length >= 1)
+  assert.ok(restarted.store.listPendingNotices().every(item => item.butlerSessionId === second.id))
+  assert.equal(restarted.workerOwner(foreign.id), second.id)
+  assert.equal((await restarted.snapshot(butlerId)).pendingNotices, undefined)
+  assert.ok((await restarted.snapshot()).blockers.some(item => item.sessionId === manual.id))
+  harness.agents.set(second.id, second)
+  harness.emit('agent/created', { agent: second, source: 'resume' })
+  const recovered = second.injected.map(promptText).join('\n')
+  assert.match(recovered, new RegExp(foreign.id))
+  assert.match(recovered, /原 owner 离线提醒/)
+  assert.doesNotMatch(recovered, new RegExp(`${own.id}|${manual.id}`))
+  assert.equal(restarted.store.listPendingNotices().length, 0)
 })

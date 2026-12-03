@@ -2,8 +2,16 @@
 
 > ⚠️ 本文件是仓库内副本，**由 `docs/dsh-superagent-butler-issues.md` 同步而来**；请改那一份，再整份覆盖这里，不要直接编辑本文，否则两份会漂移。
 
-> 最后更新：2026-11-17
+> 最后更新：2026-12-03
 > 维护方式：增量维护。新问题先入 `📥 待处理`；修完只改状态、补备注，不删条目、不复用编号。
+
+## v0.5.0 修订（2026-12-03）
+
+本次增加管家归属隔离、共享工作区内的独立项目模式、模型档位路由和 worker 会话选择器，并修复审批投卡、唤醒、过期回收与沙箱提权双请求处理。完整变更见仓库内的 `CHANGELOG.md`。
+
+I-34 与 I-37 的 2026-11-16 记录保留为历史。当前提醒和唤醒只投给 worker 所属管家，离线队列等待原管家恢复。未归属手动 worker 的状态与卡点保留在用户全局视图，管家工具、候选、审计与 thread 按归属过滤。
+
+I-38 已通过自动化验证，当前环境缺少 `dsh` 可执行文件，真实宿主冷启动与存储升级冒烟待验证。本次构建、客户端装载检查、提醒渲染检查和 405 项自动化测试通过。
 
 ## 使用说明
 
@@ -72,7 +80,7 @@
 | I-35 | 计划 scope 绝对路径与匹配相对路径错位，计划内写入被误判计划外 | ✅ 已修复 | P1 |
 | I-36 | 管家回答阻塞中的提问是假成功（answer 用了只对 continued 有效的 API） | ✅ 已修复 | P1 |
 | I-37 | 审批提醒/真唤醒发给派发者而非当前活跃管家，用户看不到 | ✅ 已修复 | P0 |
-| I-38 | 沙箱提权被拆成两次审批，批准「门禁审批」不生效 | 📥 待处理 | P0 |
+| I-38 | 沙箱提权被拆成两次审批，批准「门禁审批」不生效 | ✅ 已修复 / 真机待验证 | P0 |
 | I-39 | `butler_report_status` 的数组字段易写坏 JSON，turn 直接挂 | ✅ 已修复 | P1 |
 | I-24 | Claude 的 running 是推断值 | 🚫 不修 / 已知限制 | P2 |
 | I-25 | Codex 无法区分 root / 子会话 | 🚫 不修 / 已知限制 | P2 |
@@ -143,7 +151,7 @@
   **必须重启 dsh web 才能验证修复**：本轮修复涉及 Host 侧投递目标与唤醒目标，属启动时组装，热改无效。重启前能验证的只有「代码与配置现状」（`/superagent doctor` 看版本）；重启后才能验证「审批出现在当前管家会话 / 唤醒确实发给在线管家 / `wake_skipped` 审计出现」。2026-11-16 记录（只读调查，未改代码）。
 
 ### I-38 沙箱提权被拆成两次审批：批准「门禁审批」只放行工具，真正改沙箱模式的 escalation 仍 pending / 被误拒
-- **状态**：📥 待处理（P0；已只读定位到代码与真机证据，本轮未改）
+- **状态**：✅ 已修复，真实宿主待验证（P0，v0.5.0，2026-12-03）
 - **现象**：用户在一次 `mvn test` / `build.sh`（要读写 `~/.m2`）上反复遇到「管家说已允许，命令仍报 `Operation not permitted`」或 `the user rejected tool "bash"`。2026-11-16 19:48（**重启后**）的真机例子：worker `session-ff5974ab-e358-4b5b-96c9-afce2552398e` 的 `call_00_kmwxwoxaqcmjidcp0o2x1tqp`，宿主 session 日志（`~/.dsh/sessions/--Users-quanlou-Projects-baidu--/session-ff5974ab…/session.v4.jsonl.zstd`）里连续出现：
   - `approval/asked` seq=112，reason「申请把沙箱升级到 danger-full-access（…），会绕开沙箱的文件/网络限制」；
   - `approval/decided` seq=113，outcome `allowed-once`，19:50:47.311；
@@ -160,13 +168,21 @@
   6. **为什么时好时坏、单类测试偶尔能成功**：第二条审批若也被批准，`decideApproval` 会把第二条的 waiter resolve 成 `allowed-once`，bash 才真正拿到 danger-full-access；若没人批就挂着，若被拒就报错。今天 12/17 成功、3/17 拒绝、2/17 挂起，差异只在「第二条有没有被批」，与计划、命令内容无关。测试 `test/integration/service.test.ts:570-600` 只模拟了一次 `approval/request`，没有模拟 gate ask + tool escalation 的两次请求，所以单测全绿也漏掉了。
   7. **为什么重启后仍复现、且 recovered 卡永远批不动**：`approvalWaiters` 是内存 Map（`src/service.ts:150`，写入 `:2818`）；重启后 `init()` 把 pending 审批标 `recovered=true`（`src/service.ts:4623-4628`），但没有 waiter。此时 `decideApproval` 走「no waiter」分支，只给 worker 发一句「请重试该操作」（`:2856-2863`），却仍把审批标成 `user_approved` 并关掉卡点——**假成功**；宿主那条 approval 请求随进程消失，不可能被回溯授权。证据：`apv_f8cdac1f41764709` / `apv_6f3da49332c449af` 均 `recovered:true` 且仍 pending；重启后新产生的 `apv_b569…` 依旧成对出现，说明不是脏状态，是确定性重复。`meta.startedAt=1794829564104`（19:46:04）、`codeVersion=v0.4.5`。
 - **已排除的假设**：①「重启能修」——19:46 重启后 19:48 仍复现；②「旧代码」——meta 是 v0.4.5 / HEAD `8c8c130`；③「宿主没收到 sandbox_permissions」——宿主第二次 `approval/asked` 的 reason 就是 `escalate sandbox to danger-full-access`，参数在；④「审批应答 callId 对不上」——同一 callId 的两条 `approval/asked` 相隔 12–105ms，宿主按自己的 request id 配对，没有丢应答；⑤「只是 UI 看不见」——插件侧确实写入了两条 apv，第一条已 user_approved，第二条 pending，是真实的两次请求。
-- **修复方法**（本轮不实施，按优先级）：
+- **2026-11-16 调查方案**（实际实现见下方 v0.5.0 记录）：
   1. **同一 callId 复用已批准结果（最小改动，推荐）**：`src/service.ts` 的 `answerApproval` 在 `holdApproval` 之前判断：若 `request.reason` 以 `escalate sandbox to` 开头，且 `store.listApprovals()` 里存在同 `sessionId`+`callId`、`status==='user_approved'`、`decidedAt` 在 10 分钟内的记录 → 直接 `return 'allowed-once'`，写审计 `approval_escalation_reuse`，不再新建 apv/blocker。语义正确：用户批的就是这条调用的 `sandbox_permissions`。
   2. **或去掉门禁的重复 ask**：`src/risk.ts:143-149` 不再因 `sandbox_permissions` 单独抬 high，让 bash 工具自己的 escalation 成为唯一审批；但必须同时在 `answerApproval`/`classifyTool` 里保证 escalation 请求**永不自动放行**（不能落进 `src/service.ts:2758-2761` 的 low-risk auto 分支），否则会静默授予 danger-full-access。
   3. **按 callId 合并 pending**：`holdApproval` 若发现同 `sessionId`+`callId` 已有 pending apv，应复用同一条记录（`approvalWaiters` 改成 `Map<approvalId, Set<waiter>>` 或让两个 waiter 都挂到同一 apv），一次决定 resolve 所有 waiter；`finishApproval` 关闭 blocker 时同时按 `relatedCallId` 关（`:2881-2884`），避免第二条卡点残留。另外 `resolveBlocker`（`:4034-4044`）只按 `blockerId` 找 apv，不校验该 apv 是否仍是该 session 当前存活的请求；旧卡重复点会批到旧请求（或落到 no-waiter 假成功），建议按 `sessionId+callId` 找 live apv，找不到就返回「该审批已过期，请让 worker 重试」。
   4. **recovered 审批不再假成功**：`ApprovalStatus` 增加 `expired`（`src/types.ts:66-72`）；启动恢复时把 pending 标 `expired` 并把卡点改成「重启导致审批失效，请让 worker 重试」；`decideApproval` 无 waiter 时返回 `{ok:false, reason:'approval_expired', …}`，不再写 `user_approved`、不再关卡点；可另给 `retry` 动作发「请重试」消息。`unavailable` 已在枚举里但全仓未用（`src/types.ts:72`），不要拿它冒充已批。
   5. **补测试**：集成测试里对同一 callId 连续触发两次 `approval/request`（先 gate ask，再 escalation ask），断言只产生一条 apv、批一次后两次都拿到 `allowed-once`；再加「重启后 pending → 批准返回 expired、不产生 user_approved」用例。
 - **备注**：与 I-30/I-32/I-37 同属审批链，但问的是**执行语义**：I-30 是可见性/分层，I-32 是主动方，I-37 是投递对象，本条是「批准到底批到了哪一次请求」。与 I-36 的「假成功」同型（都忽略了宿主请求是内存态），但机制不同：I-36 是 question 通道，本条是 approval 通道的双请求。2026-11-16 只读调查（读 `~/.dsh/storages/superagent/**`、宿主 checkout、插件 src），未改代码。优先级 P0：用户明确批准后仍被拒/挂起，会诱导反复重试和误拒；recovered 卡则会长期挂着，批准也只是假成功。
+
+#### v0.5.0 实现与验证（2026-12-03）
+
+- `sandboxConsents` 仅保留本次执行的授权，原生提权消费时核对执行对象、callId、工具、参数、signal、turn、dispatch 和审批原因。用户允许一次后，匹配的原生提权请求可消费该授权。请求重放或调用上下文变化会重新进入人工审批。
+- 工具内部提权请求按高风险处理。托管子任务的审批通过根总线沿 `origin=subagent` 的父链归属到 worker，普通 fork 与手动会话沿用宿主审批流程。
+- 取消、丢失 waiter 与重启遗留审批分别结清为 `cancelled` 或 `expired`。旧卡点击返回明确错误，新请求按自己的审批 id 处理。审批决定送达与终态落盘之间的并发点击有独立的结算保护。
+- 每项审批独立投卡和去重，管家忙碌时先投卡，空闲后巡检重试唤醒。离线恢复逐张投递有效审批卡，失效请求在回放时过滤。
+- `test/integration/service.test.ts` 覆盖一次授权消费、重放、参数或信号变化、原生提权高风险处理、子任务归属、重启失效和并发取消。本次自动化测试共 405 项通过，真实宿主冷启动和存储升级冒烟待验证。
 
 ### I-39 `butler_report_status` 的四个数组字段逼模型写嵌套 JSON，写坏一次就整轮 turn 直接 error
 - **状态**：✅ 已修复（P1；2026-11-17）
@@ -681,3 +697,4 @@
 | 2026-11-16 | I-37 2A：`wakeWatch` 落盘到 `meta.wakeWatch` + `init()` 对账补记；结算改为「先审计后清记录」+ 补记幂等，覆盖 turn/end 中途重启；修掉「重启会漏记」的已知限制；补顺序护栏用例；附「重启发生在哪一刻」覆盖表与三条反向验证。条目数不变 |
 | 2026-11-17 | 修 I-39：`butler_report_status` 四个列表字段改「字符串或字符串数组」，插件内部统一归一化成数组；工具说明补照抄示例与引号硬要求；标注宿主侧 JSON 解析失败不可兜底（只降概率）。清单仍 38 条 |
 | 2026-11-16 | 新增 I-38（沙箱提权被拆成两次审批：门禁审批 + 工具内 escalation 同 callId 各一条，批第一条不生效；附 17 组双审批实测、宿主 `approval/asked` seq=112/114 证据、recovered 审批无法回溯授权）与 I-39（`butler_report_status` 四个数组字段易写坏 JSON，今天 3 个会话可核、管家记为第 4 次；建议接受字符串并归一）。清单 36 → 38 条，最大编号 I-39 |
+| 2026-12-03 | v0.5.0 增加管家归属隔离、共享项目独立模式、模型档位路由与 worker 选择器，I-38 标记自动化修复完成，I-34/I-37 增补当前归属投递规则。405 项测试通过，真实宿主冒烟待验证。 |

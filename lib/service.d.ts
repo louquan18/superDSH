@@ -19,21 +19,26 @@ export declare class SuperagentService {
     private codex?;
     private meta;
     private butlerId;
+    private readonly butlerModel;
+    private readonly butlerModelOverrides;
     private runtimes;
     /** P1：规则准确率的缓存（30s），避免每条决策都全量扫审计。 */
     private statsCache;
+    private modeUpdates;
     private lastLabelAt;
     private runtimeLoadedAt;
     private installed;
+    private removeApprovalBridge?;
     private intents;
     private approvalWaiters;
     private questionWaiters;
     private nativePlanQuestions;
-    /** 管家不在线时暂存的提醒，按管家 sessionId 分；`*` 是还没有任何管家时的公共队列。 */
+    /** 管家离线时暂存的提醒，只由所属管家恢复。 */
     private pendingButlerNotices;
     private hub;
     private timers;
     private evaluateTimers;
+    private evaluations;
     private emitTimer;
     private disposed;
     private sessionsCache;
@@ -81,6 +86,9 @@ export declare class SuperagentService {
     hardStatusFor(id: string): HardStatus;
     private agentOf;
     private isButlerAgent;
+    private applyButlerModel;
+    private restoreButlerModel;
+    private updateButlerModelAfterPresetSelection;
     /**
      * 会话当前的 preset。先建普通会话、第一轮前再切到管家时，session header 仍是旧 preset，
      * 所以以 preset 注册表记录的最新选择为准，读不到再退回 header。
@@ -126,6 +134,14 @@ export declare class SuperagentService {
      * butler_* 工具与只读护栏都用这一处，避免两处判定不一致。
      */
     isButlerAgentSession(agent: any): boolean;
+    /** 已结束的派发也保留 worker 归属，兼容已有的派发记录。 */
+    workerOwner(sessionId: string): string | undefined;
+    canManageWorker(butlerSessionId: string, sessionId: string): boolean;
+    private ownsDispatch;
+    private ownsThread;
+    private ownsBlocker;
+    private workerNotOwned;
+    private projectForButler;
     /**
      * 列表行的管家判定，依次看：本进程看到的 preset 切换、live agent 的当前 preset、
      * 已登记的管家标记（重启后冷 session 靠它）、session header。
@@ -138,23 +154,9 @@ export declare class SuperagentService {
     }>;
     /** 所有已知的管家会话：默认管家 + 以管家 preset 运行或登记过的会话。 */
     private butlerSessionIds;
-    /**
-     * 给管家发提醒（inject，不唤醒）。`butlerSessionId` 是任务的派发者：只发给它；
-     * 没有派发者、或派发者已不存在，就广播给所有管家。
-     *
-     * 传字符串时行为与旧版一致（纯文本提醒）；传 payload 时可以带上结构化 source，
-     * 客户端据此把这条消息渲染成一张可点按钮的卡片。
-     */
-    /**
-     * 选择提醒/唤醒的目标管家（I-37）。
-     *
-     * 顺序：派发者（且在线）→ 当前活跃管家（且在线）→ 任一在线管家 → 都不在线。
-     * 与 I-34 的「离线队列改投」不同：这里是**实时投递**，必须在投递前就选对目标，
-     * 不能等下一次 flush。
-     */
+    /** 提醒与唤醒只投给 worker 的所属管家，离线时保留原目标。 */
     private resolveButlerTarget;
-    /** 从会话 id 取它所属工作区（通知来源用）。 */
-    private noticeProjectKeyForSession;
+    private noticeBelongsTo;
     injectButlerNotice(payload: ButlerNoticePayload | string, butlerSessionId?: string): Promise<{
         delivered: boolean;
         queued: boolean;
@@ -167,22 +169,8 @@ export declare class SuperagentService {
     private restorePendingNotices;
     /** 通知来源的工作区（从 notice.sessionId → managed session.projectKey 取，不新造字段）。 */
     private noticeProjectKey;
-    /** 某个管家会话的工作区。 */
-    private butlerProjectKey;
     private injectMessage;
-    /**
-     * 把队列里的提醒投给这个管家（I-34 补）。
-     *
-     * 三条规则：
-     * 1. **原键优先**：`'*'` 与自己的 key 照旧取走、删除；
-     * 2. **同项目才改投**：目标管家 agent 已不存在时，只有「通知来源的 projectKey == 当前管家 projectKey」才改投给它，
-     *    避免把 A 工作区的通知塞进 B 工作区的管家；
-     * 3. **绝不静默丢弃**：不满足改投条件的条目留在队列里（快照会标成「未送达」），不 delete。
-     */
-    /**
-     * 还没送达的提醒（I-34 补）：按目标管家分组，供快照/面板展示。
-     * 目的就是「既没送达，也要看得见」——否则队列静默堆积就是死信箱。
-     */
+    /** 未送达的提醒按所属管家分组，供快照与面板展示。 */
     private pendingNoticesView;
     /** 快照里的待答提问（I-36 A）：带正文与选项，needsUiAnswer 明确标出。 */
     private pendingQuestionsView;
@@ -208,9 +196,9 @@ export declare class SuperagentService {
      */
     private settleThread;
     /** 管家工具 `butler_thread action=list` 的返回：只看还有意义的活。 */
-    listThreadsView(): any;
+    listThreadsView(butlerSessionId?: string): any;
     /** 销账（或放弃）一条活：状态落定 + 名下卡点随之归档。 */
-    closeThread(threadId: string, state: 'done' | 'abandoned', by?: 'user' | 'butler' | 'auto_ttl'): Promise<any>;
+    closeThread(threadId: string, state: 'done' | 'abandoned', by?: 'user' | 'butler' | 'auto_ttl', butlerSessionId?: string): Promise<any>;
     private completeDispatch;
     private noteTurnEnd;
     /**
@@ -250,18 +238,9 @@ export declare class SuperagentService {
      */
     private maybeWakeButler;
     private evaluateSession;
+    private evaluateCurrentSession;
     private syncBlockers;
-    /**
-     * 卡点是否该「真唤醒」管家（I-32 部分 (1)(3)：主动上报 + 主动开口）。
-     *
-     * 四道闸 + 两道防自激：
-     *  - 闸① 同签名只唤醒一次（签名落盘，与 `dispatch.progress.woke` 同一套语义）；
-     *  - 闸② 每派发配额 `maxPerDispatch`（数已落盘的 `blockerwake:` 签名）；
-     *  - 闸③ 同一 dispatch 两次唤醒间隔 ≥ `minGapMs`；
-     *  - 闸④ 管家正在 running 时不打断它的 turn；
-     *  - 防自激①：卡点所在会话如果就是管家自己的会话，**绝不唤醒**（否则管家自己产生的审批会反复叫醒自己）；
-     *  - 防自激②：签名在**发送之前**落盘，发送失败也不会下一轮立刻重发。
-     */
+    /** 审批按卡点独立唤醒，其他卡点共享派发配额。忙碌的管家先收卡。 */
     private shouldWakeForBlocker;
     /** 先落盘签名，再发送：签名在，就不会因为发送失败而陷入「醒了没成功→下一轮再醒」的环。 */
     private recordBlockerWake;
@@ -339,12 +318,17 @@ export declare class SuperagentService {
     private jobKillVerdict;
     /** 本会话是否已经批准过同一 MCP 工具（同 server 同方法）。 */
     private mcpAlreadyApproved;
+    private readonly sandboxConsents;
     private gate;
+    private routeApproval;
     private answerApproval;
     private holdApproval;
+    private readonly settlingApprovals;
+    private settleHeldApproval;
     decideApproval(approvalId: string, decision: 'allow' | 'deny', by?: 'user' | 'butler-chat', note?: string): Promise<{
         ok: boolean;
         message: string;
+        reason?: 'approval_expired';
     }>;
     private finishApproval;
     /** 收到提问就落盘（I-36 A）：重启后据此知道「有这么个提问没答」。 */
@@ -379,8 +363,9 @@ export declare class SuperagentService {
         ok: boolean;
         message: string;
     }>;
-    setMode(projectKey: string, mode: 'plan_review' | 'gate_confirm'): Promise<any>;
-    dispatchCandidates(text: string, workspaceKey?: string, cwd?: string): Promise<any>;
+    setMode(projectKey: string, mode: 'plan_review' | 'gate_confirm', butlerSessionId?: string): Promise<any>;
+    private updateMode;
+    dispatchCandidates(text: string, workspaceKey?: string, cwd?: string, butlerSessionId?: string): Promise<any>;
     private resolveProjectForText;
     /**
      * I-29：把常见的字段误用归一化（`mode`→`kind`、`targetSessionId`→`sessionId`），
@@ -388,7 +373,11 @@ export declare class SuperagentService {
      * 报错必须能自我纠正：带上实际收到的键名和最小可用示例。
      */
     private normalizeDecision;
+    private readonly modelDispatches;
+    private checkWorkerModel;
+    private selectWorkerModel;
     dispatchExecute(decision: RouteDecision, text: string, fromButlerSessionId?: string, watchdog?: any): Promise<any>;
+    private dispatchToWorker;
     private startDispatch;
     sendToSession(sessionId: string, text: string): Promise<void>;
     /**
@@ -397,8 +386,9 @@ export declare class SuperagentService {
      * 只允许 accepted/delivered；结束时同步做四件事——写审计、关掉这条派发的待审计划、
      * 解除计划门禁（门禁只看 currentDispatch，状态一变就失效）、失败时告诉 worker 别干了。
      */
-    markDispatch(dispatchId: string, outcome: string, note?: string, by?: 'user' | 'butler-chat' | 'butler-auto' | 'system'): Promise<any>;
-    reassign(dispatchId: string, targetSessionId: string): Promise<any>;
+    markDispatch(dispatchId: string, outcome: string, note?: string, by?: 'user' | 'butler-chat' | 'butler-auto' | 'system', butlerSessionId?: string): Promise<any>;
+    reassign(dispatchId: string, targetSessionId: string, butlerSessionId?: string): Promise<any>;
+    private moveDispatch;
     /**
      * 把一条文本转发给 worker 会话，并如实返回有没有送到。
      *
@@ -413,18 +403,19 @@ export declare class SuperagentService {
      * 用户会看到「刚答完又冒出来」。
      */
     private consumeDecision;
-    resolveBlocker(blockerId: string, action: 'approve' | 'reject' | 'answer' | 'dismiss' | 'retry' | 'resolve', text?: string, by?: 'user' | 'butler-chat'): Promise<any>;
+    resolveBlocker(blockerId: string, action: 'approve' | 'reject' | 'answer' | 'dismiss' | 'retry' | 'resolve', text?: string, by?: 'user' | 'butler-chat', butlerSessionId?: string): Promise<any>;
     queuedCount(sessionId: string): number;
     openBlockerKinds(sessionId: string): any[];
     /** 运行期自检：面板/CLI 用来确认门禁和 worker 工具真的挂到了真实 agent 上。 */
     diagnostics(): any;
-    snapshot(): Promise<Snapshot>;
+    snapshot(butlerSessionId?: string): Promise<Snapshot>;
     handleAction(action: string, payload?: any): Promise<any>;
     subscribe(listener: () => void): () => void;
     private queueEmit;
     private emit;
     private startTimers;
     private scan;
+    private redeliverDispatch;
     private recover;
 }
 /**

@@ -90,8 +90,11 @@ export function registerCommand(ctx: any, service: SuperagentService): void {
               ].join('\n')
               return line(text)
             }
+            const butlerSessionId = service.isButlerAgentSession(invocation?.agent)
+              ? String(invocation.agent.id)
+              : undefined
             if (sub === 'status') {
-              const snapshot = await service.snapshot()
+              const snapshot = await service.snapshot(butlerSessionId)
               const openBlockers = snapshot.blockers.length
               const pendingPlans = snapshot.plans.filter(
                 (plan) => plan.status === 'pending_review',
@@ -106,7 +109,7 @@ export function registerCommand(ctx: any, service: SuperagentService): void {
               return line(text)
             }
             if (sub === 'inbox') {
-              const snapshot = await service.snapshot()
+              const snapshot = await service.snapshot(butlerSessionId)
               if (snapshot.blockers.length === 0) return line('收件箱是空的。')
               const text = snapshot.blockers
                 .slice(0, 20)
@@ -119,7 +122,7 @@ export function registerCommand(ctx: any, service: SuperagentService): void {
             }
             if (sub === 'mode') {
               if (rest.length === 0) {
-                const snapshot = await service.snapshot()
+                const snapshot = await service.snapshot(butlerSessionId)
                 if (snapshot.projects.length === 0) return line('还没有项目记录。')
                 return line(
                   snapshot.projects
@@ -131,8 +134,10 @@ export function registerCommand(ctx: any, service: SuperagentService): void {
               if (mode !== 'plan_review' && mode !== 'gate_confirm') {
                 return fail('模式只能是 plan_review 或 gate_confirm')
               }
-              const result = await service.setMode(projectKey, mode)
-              return result?.ok === false ? fail(String(result.message)) : line('已切换')
+              const result = await service.setMode(projectKey, mode, butlerSessionId)
+              return result?.ok === false
+                ? fail(String(result.message ?? result.error))
+                : line('已切换')
             }
             if (sub === 'dispatch') {
               const [sessionId, ...textParts] = rest
@@ -144,6 +149,7 @@ export function registerCommand(ctx: any, service: SuperagentService): void {
                 // 在某个管家会话里执行的命令：提醒回到这个管家；在别处执行则广播给所有管家
                 service.isButlerAgentSession(invocation?.agent) ? String(invocation.agent.id) : undefined,
               )
+              if (result?.ok === false) return fail(String(result.message ?? result.error))
               if (result?.kind === 'clarify') {
                 return fail(`派发未完成：${result.reason ?? '目标不明确'}`)
               }
@@ -156,7 +162,7 @@ export function registerCommand(ctx: any, service: SuperagentService): void {
               return line(`管家 session：${id}`)
             }
             if (sub === 'refresh') {
-              const snapshot = await service.snapshot()
+              const snapshot = await service.snapshot(butlerSessionId)
               return line(`已刷新，生成于 ${new Date(snapshot.generatedAt).toLocaleTimeString()}`)
             }
             return fail(`未知子命令：${sub}\n${HELP}`)

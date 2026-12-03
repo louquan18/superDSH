@@ -139,11 +139,13 @@ export function applySessionEvent(
   const data = event?.data ?? {}
 
   if (type === 'turn/start') {
+    runtime.approvals.clear()
     runtime.openTurnStartSeq = Number(event.seq ?? 0)
     return
   }
 
   if (type === 'turn/end') {
+    runtime.approvals.clear()
     runtime.openTurnStartSeq = null
     const reason = data?.reason ?? {}
     const kind = String(reason?.kind ?? 'completed')

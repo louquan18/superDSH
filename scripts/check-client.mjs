@@ -97,7 +97,7 @@ assert.deepEqual(
   [...slots.keys()].sort(),
   [
     'conversation.chat.node#superagent-notice',
-    'conversation.input.dock#superagent-notices',
+    'conversation.session.header.actions#superagent-workers',
     'main#superagent',
     'sidebar.panellist#superagent',
     'sidebar.session.row.hover#superagent-soft-status',
@@ -148,13 +148,5 @@ assert.equal(node.kind, 'superagent-notice')
 assert.equal(node.target, 'chat')
 assert.equal(node.visibility, 'visible')
 assert.equal(node.groupTree, undefined, 'a notice sits in the surrounding run like a native context row')
-
-// 管家会话的待处理条：只有管家会话才渲染。
-const dock = slots.get('conversation.input.dock#superagent-notices').definition
-assert.equal(typeof dock.inject, 'function')
-const dockProps = dock.inject('session-1')
-assert.equal(dockProps.sessionId, 'session-1')
-assert.ok(dockProps.store, 'dock needs the shared store')
-assert.ok(dockProps.api, 'dock needs the action api')
 
 console.log(`client smoke ok: ${registered.length} slots, ${definitions.length} definitions, ${source.length} bytes`)

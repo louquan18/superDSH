@@ -13,6 +13,13 @@ import {
 // 类型从 sources/types.ts 上来；这里继续 re-export，保持既有 import 路径可用。
 export type { SourceDigest, SourceSessionLite }
 
+// sessionController.prompt records requestId verbatim as user/message.source.rpcId.
+const wakeRequestPrefix = 'superagent-butler:wake:'
+
+function isButlerWake(source: any): boolean {
+  return source?.kind === 'user' && typeof source.rpcId === 'string' && source.rpcId.startsWith(wakeRequestPrefix)
+}
+
 export interface DshSourceOptions {
   ctx: any
 }
@@ -153,6 +160,7 @@ export class DshSource implements SessionSource {
     const out: string[] = []
     for (const event of events) {
       if (event.type !== 'user/message') continue
+      if (isButlerWake(event.data?.source)) continue
       const text = extractText(event.data?.content)
       if (!text) continue
       if (String(event.data?.source?.kind ?? '') !== 'user') continue
@@ -238,6 +246,10 @@ export class DshSource implements SessionSource {
   newRequestId(): string {
     return randomUUID()
   }
+
+  promptWake(sessionId: string, text: string, key?: string): Promise<void> {
+    return this.prompt(sessionId, text, wakeRequestPrefix + (key ?? this.newRequestId()))
+  }
 }
 
 export function digestText(digest: SourceDigest | undefined, max = 1200): string {
@@ -246,7 +258,7 @@ export function digestText(digest: SourceDigest | undefined, max = 1200): string
   lines.push(`标题：${digest.title}`)
   const events = digest.events ?? []
   const relevant = events
-    .filter((event) => event.type === 'user/message' || event.type === 'assistant/message')
+    .filter((event) => event.type === 'assistant/message' || (event.type === 'user/message' && !isButlerWake(event.data?.source)))
     .slice(-8)
   for (const event of relevant) {
     const text =

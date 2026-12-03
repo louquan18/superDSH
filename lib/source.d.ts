@@ -30,5 +30,6 @@ export declare class DshSource implements SessionSource {
     removeQueued(sessionId: string, itemId: string): Promise<boolean>;
     findDelivered(sessionId: string, requestId: string): Promise<boolean>;
     newRequestId(): string;
+    promptWake(sessionId: string, text: string, key?: string): Promise<void>;
 }
 export declare function digestText(digest: SourceDigest | undefined, max?: number): string;
