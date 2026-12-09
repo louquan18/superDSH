@@ -1552,7 +1552,10 @@
         h('span', { className: 'sab-notice-title' }, notice.title),
         h('span', { className: 'sab-note' }, fmtTime(notice.at)),
       ),
-      notice.detail ? h('div', { className: 'sab-notice-detail' }, truncate(notice.detail, 400)) : null,
+      notice.detail ? h('div', {
+        className: 'sab-notice-detail',
+        style: notice.kind === 'result' ? { whiteSpace: 'pre-wrap' } : undefined,
+      }, notice.kind === 'result' ? notice.detail : truncate(notice.detail, 400)) : null,
       planText
         ? h(
             'pre',
@@ -1624,6 +1627,30 @@
         error ? h('span', { className: 'sab-error' }, error) : null,
       ),
     )
+  }
+
+  // dsh 的 prompt 只保留 rpcId 和 content。用派发 ID 校验正文，再交由正常卡片渲染。
+  function dispatchResultNotice(event: any): any {
+    const source = event.data?.source
+    const prefix = 'superagent-butler:result:'
+    if (source?.kind !== 'user' || typeof source.rpcId !== 'string' || !source.rpcId.startsWith(prefix)) return null
+    const content = event.data?.content
+    const text = Array.isArray(content) ? content.find((part: any) => part?.type === 'text')?.text : content
+    const header = '【管家·交付结果】\n'
+    if (typeof text !== 'string' || !text.startsWith(header)) return null
+    try {
+      const data = JSON.parse(text.slice(header.length))
+      if (!data?.dispatchId || source.rpcId !== prefix + data.dispatchId ||
+          typeof data.sessionId !== 'string' || !data.sessionId || typeof data.result !== 'string') return null
+      return {
+        id: source.rpcId, at: event.time, kind: 'result', category: 'dispatch',
+        title: `${data.sessionTitle || data.sessionId}：交付结果`, detail: data.result,
+        sessionId: data.sessionId, dispatchId: data.dispatchId,
+        actions: [{ verb: 'open_session', label: '打开会话' }],
+      }
+    } catch {
+      return null
+    }
   }
 
   // 旧 progress 协议用 dispatch 同时表示阶段进度和结果，结果标题由插件生成。
@@ -2086,16 +2113,17 @@
           // sessionController.prompt 固定写入 kind:user，并把 requestId 存入 rpcId。
           const wake = source?.kind === 'user' && typeof source.rpcId === 'string' &&
             source.rpcId.startsWith('superagent-butler:wake:')
-          if (!wake && source?.kind !== 'superagent-notice') return null
+          if (!wake && source?.kind !== 'superagent-notice' && !dispatchResultNotice(event)) return null
           return { id: String(event.data.id), role: 'start', exclusive: true }
         },
         start(_context: any, match: any) {
           const event = match.event
+          const result = dispatchResultNotice(event)
           return {
             seq: event.seq,
             time: event.time,
             content: event.data.content,
-            source: event.data.source,
+            source: result ? { notice: result } : event.data.source,
           }
         },
         update(context: any) {

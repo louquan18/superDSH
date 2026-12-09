@@ -5,12 +5,13 @@ import { Store } from './store.js';
 import { type VersionInfo } from './version.js';
 import { type SessionRuntime } from './status.js';
 import type { ButlerNoticePayload, Config, HardStatus, Project, RouteDecision, Snapshot } from './types.js';
-export declare const WORKER_PROMPT = "You are a worker managed by the SuperAgent butler. The butler is a read-only router; it does not do the work. Report your state at the start, at major milestones, before ending a turn, when blocked, and when you need a user decision, using butler_report_status. Keep the report short and factual.\n\nIf you are working on a task dispatched by the butler (marked \u3010\u7BA1\u5BB6\u6D3E\u53D1\u3011) and the project is in plan-review mode, do not edit files or run mutating commands before your plan for this task is approved. Call butler_submit_plan with a complete plan and a structured scope (paths/commands). Then end the turn and wait. The host enforces this: a mutating tool call without an approved plan is denied. Do not try to bypass a denial; submit a plan or ask the butler.\n\nIf this project is in gate-confirm mode, proceed directly. High-risk or out-of-plan operations will be held for the user; low-risk operations may be approved automatically.";
+export declare const WORKER_PROMPT = "You are a worker managed by the SuperAgent butler. The butler is a read-only router; it does not do the work. Report your state at the start, at major milestones, before ending a turn, when blocked, and when you need a user decision, using butler_report_status. Keep the report short and factual.\n\nFor a \u3010\u7BA1\u5BB6\u6D3E\u53D1\u3011 task, copy dispatchId from that task's message into each report. Use outcome=\"progress\" while working, blocked or waiting for plan approval. When you have finished the requested work, call butler_report_status before your final reply with outcome=\"delivered\", the same dispatchId, and the complete user-facing conclusion in result. Include artifacts and verification where relevant. User acceptance and optional follow-up may remain in next. For an older dispatch message without an ID, omit outcome and result, put the final conclusion in done and leave next empty when the work is finished.\n\nIf you are working on a task dispatched by the butler (marked \u3010\u7BA1\u5BB6\u6D3E\u53D1\u3011) and the project is in plan-review mode, do not edit files or run mutating commands before your plan for this task is approved. Call butler_submit_plan with a complete plan and a structured scope (paths/commands). Then end the turn and wait. The host enforces this: a mutating tool call without an approved plan is denied. Do not try to bypass a denial; submit a plan or ask the butler.\n\nIf this project is in gate-confirm mode, proceed directly. High-risk or out-of-plan operations will be held for the user; low-risk operations may be approved automatically.";
 export declare class SuperagentService {
     readonly ctx: any;
     readonly config: Config;
     readonly store: Store;
     readonly source: DshSource;
+    private readonly results;
     /** 多来源注册表；P0 只注册 dsh，P1 起按配置注册 claude。 */
     readonly sources: SourceRegistry;
     /** P0 版本戳：本次运行的代码版本与配置指纹。 */
@@ -147,7 +148,9 @@ export declare class SuperagentService {
      * 已登记的管家标记（重启后冷 session 靠它）、session header。
      */
     private isButlerSessionRow;
-    noteReport(agent: any, args: any): Promise<any>;
+    /** Which dispatch message had this worker actually consumed when it made the tool call? */
+    private reportRequestId;
+    noteReport(agent: any, args: any, callId?: string): Promise<any>;
     sendToButler(text: string): Promise<{
         sessionId: string;
         accepted: boolean;
@@ -199,6 +202,7 @@ export declare class SuperagentService {
     listThreadsView(butlerSessionId?: string): any;
     /** 销账（或放弃）一条活：状态落定 + 名下卡点随之归档。 */
     closeThread(threadId: string, state: 'done' | 'abandoned', by?: 'user' | 'butler' | 'auto_ttl', butlerSessionId?: string): Promise<any>;
+    private canCompleteReport;
     private completeDispatch;
     private noteTurnEnd;
     /**

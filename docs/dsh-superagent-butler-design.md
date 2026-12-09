@@ -71,7 +71,7 @@
 | Cordis | `@deepseek-ai/cordis ~4.0.5` |
 | Node | `^22.19.0 || >=24.0.0`（dsh 的 engines） |
 | Web 形态 | `dsh web`（`--profile web`），本机 `http://127.0.0.1:3080` |
-| 插件锁定方式 | `package.json` 的 `engines.dsh: "0.2.1-rc.2"`，精确匹配；不声明宽松范围 |
+| 宿主兼容范围 | 当前 `package.json` 声明 `engines.dsh` 为 `^0.2.1-rc.2`。已运行的宿主及预发布版范围见 [README](../README.md)。 |
 | 不依赖 | `dsh-agent-teams`、`dsh-superagent` 原型、任何 dsh core 修改 |
 
 ### 1.2 调研到的能力与扩展点

@@ -122,6 +122,58 @@ test('ask_user_question opens and closes a pending question', () => {
   assert.equal(runtime.questions.size, 0)
 })
 
+test('显式交付保留完整结果正文与用户验收步骤，允许 done 为空', () => {
+  const result = `接口检查通过；附核验记录\n\n${'明细'.repeat(260)}\n\n[报告](reports/check.md)`
+  const soft = parseReportStatus({
+    goal: '核对接口', dispatchId: 'dsp_A', outcome: 'delivered', result, next: '用户真机验收',
+  }, 123)
+  assert.deepEqual(soft, {
+    goal: '核对接口', dispatchId: 'dsp_A', outcome: 'delivered', result,
+    done: [], next: ['用户真机验收'], decisions: [], blockers: [], source: 'tool', reportedAt: 123,
+  })
+})
+
+test('相同 done/next 在显式进度和旧报告中保留各自语义', () => {
+  const items = { goal: '交审', done: ['已提交计划'], next: [] }
+  const legacy = parseReportStatus(items, 1)!
+  const progress = parseReportStatus({ ...items, outcome: 'progress', dispatchId: 'dsp_A' }, 1)!
+  assert.equal(Object.hasOwn(legacy, 'outcome'), false)
+  assert.equal(Object.hasOwn(legacy, 'result'), false)
+  assert.deepEqual(progress, { ...legacy, outcome: 'progress', dispatchId: 'dsp_A' })
+})
+
+test('不完整或冲突的交付字段不能回退为旧式完工', () => {
+  const legacyDone = { goal: '检查接口', done: '已检查', next: [] }
+  for (const fields of [
+    { outcome: 'delivered', result: '已完成' },
+    { outcome: 'delivered', dispatchId: '  ', result: '已完成' },
+    { outcome: 'delivered', dispatchId: 123, result: '已完成' },
+    { outcome: 'delivered', dispatchId: 'dsp_A' },
+    { outcome: 'delivered', dispatchId: 'dsp_A', result: '\n ' },
+    { outcome: 'delivered', dispatchId: 'dsp_A', result: ['已完成'] },
+    { outcome: 'complete', dispatchId: 'dsp_A', result: '已完成' },
+    { outcome: 'progress', result: '已完成' },
+    { dispatchId: 'dsp_A', result: '已完成' },
+  ]) {
+    assert.equal(parseReportStatus({ ...legacyDone, ...fields }), undefined, JSON.stringify(fields))
+  }
+})
+
+test('回放旧报告恢复状态，尚未核验归属的上报只登记工具调用', () => {
+  const report = 'butler_report_status'
+  const current = { goal: '当前派发 B', done: ['已阅读文档'], next: ['核对实现'] }
+  const runtime = foldSession('worker', [toolCall(1, 'legacy', report, current)])
+  for (const args of [
+    { goal: '历史派发 A', dispatchId: 'dsp_A', outcome: 'delivered', result: 'A 的结果' },
+    { goal: '历史派发 A', dispatchId: 'dsp_A', done: ['A 已完成'] },
+    { goal: '历史派发 A', outcome: 'progress', decisions: ['A 的决策'] },
+  ]) {
+    applySessionEvent(runtime, toolCall(2, 'late-call', report, args))
+    assert.deepEqual(runtime.toolCalls.get('late-call')?.args, args)
+    assert.deepEqual(runtime.softStatus, parseReportStatus(current, 1))
+  }
+})
+
 test('write tool calls append to the edit ring', () => {
   const runtime = foldSession('s1', [
     toolCall(1_000, 'w1', 'write', { file_path: '/proj/src/a.ts', content: 'x' }),

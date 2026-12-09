@@ -15,6 +15,7 @@ import path from 'node:path'
 import { afterEach, test } from 'node:test'
 import { SuperagentService } from '../../src/service.js'
 import { createButlerTools } from '../../src/butler-tools.js'
+import { createWorkerTools } from '../../src/worker-tools.js'
 import { apply as applyButlerPreset } from '../../src/butler/index.js'
 import type { ButlerNotice, Dispatch } from '../../src/types.js'
 
@@ -23,17 +24,17 @@ interface Harness {
   service: SuperagentService
   agents: Map<string, any>
   sessions: Map<string, any>
-  prompts: Array<{ sessionId: string; content: any; requestId: string }>
+  prompts: Array<{ sessionId: string; content: any; requestId: string; mode: string }>
   emit(event: string, ...args: any[]): void
   addAgent(id: string, cwd: string, preset?: string): any
   gate(agent: any, name: string, args: any, callId?: string): Promise<any>
   approval(agent: any, request: any): Promise<any>
+  restartOffline(config?: any): Promise<Harness>
   cleanup(): Promise<void>
 }
 
-function createHarness(cwd: string): Harness {
+function createHarness(cwd: string, storage = new Map<string, Map<string, any>>()): Harness {
   let spec: any = null
-  const storage = new Map<string, Map<string, any>>()
   const domain = {
     table(name: string) {
       let map = storage.get(name)
@@ -74,7 +75,7 @@ function createHarness(cwd: string): Harness {
 
   const agents = new Map<string, any>()
   const sessions = new Map<string, any>()
-  const prompts: Array<{ sessionId: string; content: any; requestId: string }> = []
+  const prompts: Harness['prompts'] = []
   const listeners = new Map<string, Array<(...args: any[]) => any>>()
   let counter = 0
 
@@ -115,7 +116,7 @@ function createHarness(cwd: string): Harness {
       return { sessionId: id }
     },
     async prompt(request: any) {
-      prompts.push({ sessionId: request.sessionId, content: request.content, requestId: request.requestId })
+      prompts.push({ sessionId: request.sessionId, content: request.content, requestId: request.requestId, mode: request.mode })
       return { accepted: true }
     },
     async rename(request: any) {
@@ -158,7 +159,7 @@ function createHarness(cwd: string): Harness {
       const session = sessions.get(id)
       return {
         header: { id, cwd: session?.cwd, createdAt: session?.updatedAt ?? 1 },
-        events: [],
+        events: session?.events ?? [],
         projections: { asOfSeq: 0, values: {} },
       }
     },
@@ -210,6 +211,7 @@ function createHarness(cwd: string): Harness {
         id,
         cwd: agentCwd,
         title: `title-${id}`,
+        events: sessions.get(id)?.events,
         updatedAt: Date.now(),
         agentPreset: preset,
       })
@@ -241,6 +243,15 @@ function createHarness(cwd: string): Harness {
       const answer = (i: number): Promise<any> =>
         handlers[i] ? handlers[i](event, () => answer(i + 1)) : Promise.resolve('unavailable')
       return answer(0)
+    },
+    async restartOffline(config = {}) {
+      harness.service!.dispose()
+      // 模拟宿主进程重启，只恢复持久化表和会话历史，重新创建总线和全部 agent。
+      const fresh = createHarness(cwd, structuredClone(storage))
+      for (const [id, session] of sessions) fresh.sessions.set(id, structuredClone(session))
+      fresh.service = await SuperagentService.create(fresh.ctx, config)
+      active.push(fresh)
+      return fresh
     },
     async cleanup() {
       harness.service?.dispose()
@@ -1629,15 +1640,15 @@ function progressCards(agent: any): any[] {
     .filter((notice) => notice && notice.kind === 'progress')
 }
 
-test('A 任务完成后有进度提醒，但不进待办条', async () => {
+test('A 旧格式完工后向管家投完整结果，快照无待办或卡点', async () => {
   const { harness, cwd } = await boot()
-  const { butler } = await withButler(harness, cwd)
+  const { butlerId } = await withButler(harness, cwd)
   const worker = harness.addAgent('worker-done', cwd)
   await harness.service.listSessions(true)
-  await harness.service.dispatchExecute(
+  const started = await harness.service.dispatchExecute(
     { kind: 'reuse', sessionId: 'worker-done', reason: '集成测试' },
     '跑一下检查',
-    harness.service.butlerSessionId ?? undefined,
+    butlerId,
   )
   await harness.service.noteReport(worker, {
     goal: '检查',
@@ -1646,36 +1657,19 @@ test('A 任务完成后有进度提醒，但不进待办条', async () => {
     blockers: [],
     decisions: [],
   })
-  // completeDispatch 是异步收尾（审计 + 提醒），等它落地。
-  await tick()
-
-  const texts = notices(butler)
-  assert.ok(
-    texts.some((text) => /任务完成/.test(text)),
-    '完成必须有一条进度提醒',
-  )
+  assert.ok(await waitFor(() => resultPrompts(harness, '读完 util.ts').length > 0))
+  assertResultRecipient(harness, butlerId, started.dispatchId, '读完 util.ts')
 
   const snapshot = await harness.service.snapshot()
   assert.equal(
     snapshot.dispatches.find((item) => item.targetSessionId === 'worker-done')?.status,
     'completed',
   )
-  // progress 是通知：不进待办条、不产生 blocker。
   assert.equal(snapshot.blockerNotices.length, 0)
   assert.deepEqual(
     snapshot.blockers.filter((item) => item.sessionId === 'worker-done'),
     [],
   )
-
-  const card = progressCards(butler).find((notice) => /任务完成/.test(notice.title))
-  assert.ok(card, '完成要有一张 progress 卡')
-  assert.deepEqual(
-    card.actions.map((action: any) => action.verb),
-    ['open_session'],
-    'progress 只能有「打开会话」，不能有待办按钮',
-  )
-  assert.equal(card.blockerId, undefined)
-  assert.equal(card.neededAction, undefined)
 })
 
 test('A2 running → idle 报「阶段结束」并带下一步', async () => {
@@ -2436,7 +2430,8 @@ test('B-1 进度通知：同签名去重、超上限裁剪、过期不可见', a
 })
 
 test('B-1 唤醒有界：连续 10 次事件不超过 maxPerDispatch；关掉开关完全静默', async () => {
-  const { harness, cwd } = await boot()
+  // 此用例会切换 enabled，给它独立的 wake 配置，避免改写后续用例的默认值。
+  const { harness, cwd } = await boot({ progress: { wake: { enabled: true } } })
   const butlerId = await harness.service.ensureButler()
   const butler = harness.addAgent(butlerId, cwd, 'superagent-butler')
   butler.status = 'idle'
@@ -4273,6 +4268,219 @@ function assertOwnershipDenied(result: any, reason = 'worker_not_owned') {
   assert.equal(result.reason ?? result.error, reason, JSON.stringify(result))
   assert.notEqual(result.ok, true)
 }
+
+function workerReport(harness: Harness, worker: any, args: Record<string, unknown>) {
+  return createWorkerTools(harness.service, worker).reportStatus.execute(args, { agent: worker })
+}
+
+function resultPrompts(harness: Harness, body: string) {
+  return harness.prompts.filter(prompt => promptText(prompt).includes(body))
+}
+
+function assertResultRecipient(harness: Harness, ownerId: string, dispatchId: string, body: string) {
+  const matches = resultPrompts(harness, body)
+  assert.deepEqual(matches.map(({ sessionId, mode }) => [sessionId, mode]), [[ownerId, 'queue']], body)
+  const [prompt] = matches
+  assert.equal(prompt.requestId, `superagent-butler:result:${dispatchId}`)
+  const text = promptText(prompt)
+  const header = '【管家·交付结果】\n'
+  assert.ok(text.startsWith(header), text)
+  const data = JSON.parse(text.slice(header.length))
+  assert.equal(data.dispatchId, dispatchId)
+  assert.equal(data.sessionId, harness.service.store.getDispatch(dispatchId)?.targetSessionId)
+  assert.equal(data.result, body)
+  for (const agent of harness.agents.values()) {
+    if (agent.id !== ownerId) assert.ok(agent.injected.every((m: any) => !promptText(m).includes(body)))
+  }
+  return prompt
+}
+
+function completedTurn(harness: Harness, sessionId: string) {
+  harness.emit('session/event', { id: sessionId }, {
+    type: 'turn/end', time: Date.now() + 1, data: { reason: { kind: 'completed' } },
+  })
+}
+
+test('交付结果：两个 worker 在普通唤醒冷却内各唤醒原管家，待发里程碑不吞结果正文', async () => {
+  const { harness, cwd, second: owner, foreign: first, foreignDispatch } = await bootOwnership()
+  const { service } = harness
+  const otherWorker = harness.addAgent('result-worker-2', cwd)
+  await service.listSessions(true)
+  const otherDispatch = await service.dispatchExecute(
+    { kind: 'reuse', sessionId: otherWorker.id, reason: '交付测试' }, '审查配置', owner.id,
+  )
+  assert.equal(otherDispatch.kind, 'reuse', JSON.stringify(otherDispatch))
+
+  // 先用阶段结束触发一次真正的普通进度唤醒，进入默认的 120 秒冷却。
+  first.status = 'running'
+  await (service as any).evaluateSession(first.id)
+  first.status = 'idle'
+  completedTurn(harness, first.id)
+  await (service as any).evaluateSession(first.id)
+  assert.ok(service.store.listAudit().some(a => a.sessionId === first.id && a.action === 'wake'))
+  const milestone = '已对齐接口的返回类型'
+  await workerReport(harness, first, { goal: '核对接口', done: [milestone], next: ['校验请求样例'] })
+  assert.ok(!notices(owner).some(text => text.includes(milestone)))
+  const pending = (service as any).progressPending.get(first.id) as Array<{ text: string }>
+  assert.ok(pending.some(item => item.text.includes(milestone)), '需要先复现里程碑已在合并窗口内等待')
+
+  const results = [
+    { worker: first, dispatchId: foreignDispatch.dispatchId, body: '请求样例通过，客户端可按新接口联调。' },
+    { worker: otherWorker, dispatchId: otherDispatch.dispatchId, body: '配置核验通过，两个环境的开关均已生效。' },
+  ]
+  for (const { worker, dispatchId, body } of results) {
+    const response = await workerReport(harness, worker, {
+      goal: '验收', dispatchId, outcome: 'delivered', result: body, next: ['请用户真机验收'],
+    })
+    assert.equal(response.ok, true, JSON.stringify(response))
+    assert.ok(await waitFor(() => resultPrompts(harness, body).length > 0), body)
+  }
+  const [a, b] = results.map(({ dispatchId, body }) => assertResultRecipient(harness, owner.id, dispatchId, body))
+  assert.notEqual(a.requestId, b.requestId)
+  assert.ok(!promptText(a).includes(results[1].body) && !promptText(b).includes(results[0].body))
+})
+
+test('交付结果：显式 progress 和待审计划正常结束 turn 均不触发交付，旧上报仍可完工', async () => {
+  const { harness, cwd, butlerId, own, ownDispatch } = await bootOwnership()
+  const { service } = harness
+  const progress = { goal: '改扫描', done: ['读完扫描逻辑'], next: [] }
+  assert.ok((await workerReport(harness, own, { ...progress, dispatchId: ownDispatch.dispatchId, outcome: 'progress' })).ok)
+  assert.equal(service.store.currentDispatch(own.id)?.id, ownDispatch.dispatchId)
+  const rpcId = `superagent-butler:result:${ownDispatch.dispatchId}`
+  assert.ok(!harness.prompts.some(p => p.requestId === rpcId))
+
+  const plan = await service.submitPlan(own, planArgs())
+  assert.equal(plan.status, 'pending_review')
+  const planDone = '已提交扫描计划'
+  await workerReport(harness, own, { goal: '改扫描', done: [planDone], next: [] })
+  completedTurn(harness, own.id)
+  await (service as any).evaluateSession(own.id)
+  assert.equal(service.store.currentDispatch(own.id)?.id, ownDispatch.dispatchId)
+  assert.equal(service.store.getPlan(plan.planId)?.status, 'pending_review')
+  assert.equal((await harness.gate(own, 'write', { file_path: path.join(cwd, 'src/progress.ts'), content: 'test' })).kind, 'deny')
+  assert.ok(!harness.prompts.some(p => p.requestId === rpcId))
+
+  assert.equal((await service.reviewPlan(plan.planId, 'approve', undefined)).ok, true)
+  const legacyBody = '旧版 worker 已完成扫描修复'
+  assert.ok((await workerReport(harness, own, { goal: '改扫描', done: [legacyBody], next: [] })).ok)
+  assert.ok(await waitFor(() => resultPrompts(harness, legacyBody).length > 0))
+  assertResultRecipient(harness, butlerId, ownDispatch.dispatchId, legacyBody)
+  assert.equal(service.store.getDispatch(ownDispatch.dispatchId)?.status, 'completed')
+})
+
+test('交付结果：原管家离线时落盘，新宿主恢复后仅向原管家补投一次', async () => {
+  const { harness, cwd, butlerId, second: owner, foreign: worker, foreignDispatch } = await bootOwnership()
+  const body = '离线期间已生成核验报告，三项校验均通过。'
+  const report = { goal: '核验', dispatchId: foreignDispatch.dispatchId, outcome: 'delivered', result: body }
+  harness.agents.delete(owner.id)
+  harness.emit('agent/disposed', { agent: owner })
+  assert.ok((await workerReport(harness, worker, report)).ok)
+  assert.deepEqual(resultPrompts(harness, body), [])
+
+  const recovered = await harness.restartOffline({ blockerWake: { enabled: false } })
+  recovered.addAgent(butlerId, cwd, 'superagent-butler')
+  await (recovered.service as any).scan()
+  assert.deepEqual(resultPrompts(recovered, body), [])
+  const resumed = recovered.addAgent(owner.id, cwd, 'superagent-butler')
+  assert.ok(await waitFor(() => resultPrompts(recovered, body).length > 0))
+  const prompt = assertResultRecipient(recovered, owner.id, report.dispatchId, body)
+  // 宿主已将稳定 requestId 写入原管家会话，重复 RPC 回执、恢复事件和上报都不能产生第二轮。
+  const event = { type: 'user/message', seq: 1, time: Date.now(), data: {
+    source: { kind: 'user', rpcId: prompt.requestId }, content: prompt.content,
+  } }
+  recovered.sessions.get(owner.id).events = [event]
+  recovered.emit('session/event', { id: owner.id }, event)
+  recovered.emit('session/event', { id: owner.id }, event)
+  recovered.emit('agent/created', { agent: resumed, source: 'resume' })
+  await workerReport(recovered, recovered.addAgent(worker.id, cwd), report)
+  await (recovered.service as any).scan()
+  assertResultRecipient(recovered, owner.id, report.dispatchId, body)
+
+  const again = await recovered.restartOffline()
+  again.addAgent(owner.id, cwd, 'superagent-butler')
+  await (again.service as any).scan()
+  assert.deepEqual(resultPrompts(again, body), [])
+})
+
+test('交付结果：原管家忙时保留交付，转空闲后重复上报和扫描也只处理一次', async () => {
+  const { harness, second: owner, foreign: worker, foreignDispatch } = await bootOwnership()
+  const body = '导出的两份对账单金额一致。'
+  const report = { goal: '对账', dispatchId: foreignDispatch.dispatchId, outcome: 'delivered', result: body }
+  owner.status = 'running'
+  harness.sessions.get(owner.id).running = true
+  harness.emit('agent/status', { agent: owner, status: 'running' })
+  assert.ok((await workerReport(harness, worker, report)).ok)
+  await workerReport(harness, worker, report)
+  await (harness.service as any).scan()
+  assert.ok(resultPrompts(harness, body).every(p => p.mode === 'queue' && p.sessionId === owner.id))
+
+  owner.status = 'idle'
+  harness.sessions.get(owner.id).running = false
+  completedTurn(harness, owner.id)
+  harness.emit('agent/status', { agent: owner, status: 'idle' })
+  await (harness.service as any).scan()
+  assert.ok(await waitFor(() => resultPrompts(harness, body).length > 0))
+  assertResultRecipient(harness, owner.id, report.dispatchId, body)
+})
+
+test('交付结果：复用同一 worker 后，旧派发的显式和旧格式报告都不能归入新派发', async () => {
+  const { harness, butlerId, own: worker, ownDispatch } = await bootOwnership()
+  const { service } = harness
+  const first = service.store.getDispatch(ownDispatch.dispatchId)!
+  const report = createWorkerTools(service, worker).reportStatus
+  const oldResult = { goal: '第一项核验', dispatchId: first.id, outcome: 'delivered', result: '第一项核验完成。' }
+
+  const next = await service.dispatchExecute(
+    { kind: 'reuse', sessionId: worker.id, reason: '复用执行者' }, '第二项核验', butlerId,
+  )
+  assert.equal(next.kind, 'reuse', JSON.stringify(next))
+  const second = service.store.getDispatch(next.dispatchId)!
+  const message = (rpcId: string) => ({ type: 'user/message', data: { source: { kind: 'user', rpcId } } })
+  const call = (callId: string) => ({ type: 'tool/call', data: { callId, name: report.name } })
+  const events = [message(first.requestId), call('old-result'), call('old-legacy')]
+  harness.sessions.get(worker.id).events = events
+  assert.equal(service.store.getDispatch(first.id)?.status, 'superseded')
+  assert.equal((await report.execute({ ...oldResult, dispatchId: second.id }, { agent: worker, callId: 'old-result' })).error, 'dispatch_mismatch')
+  assert.ok((await report.execute(oldResult, { agent: worker, callId: 'old-result' })).ok)
+  assert.ok(await waitFor(() => resultPrompts(harness, oldResult.result).length === 1))
+  assert.equal(service.store.currentDispatch(worker.id)?.id, second.id)
+  assert.notEqual(service.store.getSession(worker.id)?.softStatus?.result, oldResult.result)
+  events.push(message(second.requestId), call('new-legacy'))
+  const oldLegacy = { goal: '第一项核验', done: ['旧调用迟到的结论'], next: [] }
+  assert.ok((await report.execute(oldResult, { agent: worker, callId: 'old-result' })).ok)
+  assert.equal((await report.execute(oldLegacy, { agent: worker, callId: 'old-legacy' })).error, 'dispatch_mismatch')
+  assert.equal(service.store.currentDispatch(worker.id)?.id, second.id)
+  assert.deepEqual(resultPrompts(harness, oldLegacy.done[0]), [])
+  assert.ok(!harness.prompts.some(p => p.requestId === `superagent-butler:result:${second.id}`))
+
+  const currentBody = '第二项核验完成。'
+  assert.ok((await report.execute({ goal: '第二项核验', done: [currentBody], next: [] }, { agent: worker, callId: 'new-legacy' })).ok)
+  assert.ok(await waitFor(() => resultPrompts(harness, currentBody).length === 1))
+  assertResultRecipient(harness, butlerId, first.id, oldResult.result)
+  assertResultRecipient(harness, butlerId, second.id, currentBody)
+  assert.equal(service.store.getDispatch(second.id)?.status, 'completed')
+})
+
+test('旧式完工在投递已入账后写派发失败，可重试完成且不重复通知', async () => {
+  const { harness, butlerId, own, ownDispatch } = await bootOwnership()
+  const { store } = harness.service
+  const original = store.putDispatch.bind(store)
+  let failOnce = true
+  store.putDispatch = async dispatch => {
+    if (dispatch.id === ownDispatch.dispatchId && dispatch.status === 'completed' && failOnce) {
+      failOnce = false
+      throw new Error('模拟写入失败')
+    }
+    return original(dispatch)
+  }
+  const body = '数据校验通过，待用户验收。'
+  const args = { goal: '校验', done: [body], next: [] }
+  await assert.rejects(workerReport(harness, own, args), /模拟写入失败/)
+  assert.ok((await workerReport(harness, own, args)).ok)
+  assert.equal(store.getDispatch(ownDispatch.dispatchId)?.status, 'completed')
+  assert.ok(await waitFor(() => resultPrompts(harness, body).length > 0))
+  assertResultRecipient(harness, butlerId, ownDispatch.dispatchId, body)
+})
 
 test('worker owner 从最新带 owner 历史推导，完成和失败后保留，纯手动历史仍未分配', async () => {
   const { harness, cwd } = await boot()

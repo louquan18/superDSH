@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { defineTool } from '../../src/tools.js'
 import { createWorkerTools } from '../../src/worker-tools.js'
+import { parseReportStatus } from '../../src/status.js'
 import { isLosslessJson, findLossyPath } from '../lossless.js'
 
 test('defineTool strips undefined from tool results', async () => {
@@ -56,4 +57,29 @@ test('I-39 butler_report_status 的四个列表字段接受字符串或字符串
   assert.equal(typeof parsed.goal, 'string')
   assert.equal(typeof parsed.done, 'string', '示例优先用字符串形式（最不容易写坏）')
   assert.ok(!JSON.stringify(parsed).includes('undefined'))
+})
+
+test('worker 工具声明交付字段，提示中的两种 JSON 示例均能解析', () => {
+  const { reportStatus } = createWorkerTools({} as any, { id: 'worker' })
+  const { outcome, result, dispatchId } = reportStatus.parameters.properties
+  assert.deepEqual(outcome.enum, ['progress', 'delivered'])
+  assert.equal(result.type, 'string')
+  assert.equal(dispatchId.type, 'string')
+  const examples = String(reportStatus.description).split('\n')
+    .filter(line => line.startsWith('{'))
+    .map(line => parseReportStatus(JSON.parse(line)))
+  assert.ok(examples.some(example => example?.outcome === 'progress'))
+  assert.ok(examples.some(example => example?.outcome === 'delivered' && example.dispatchId && example.result))
+})
+
+test('仅本 worker 能上报，转发时保留原始宿主 callId 和 dispatchId', async t => {
+  const agent = { id: 'worker-A' }
+  const args = { goal: '交付', dispatchId: 'dsp_A', outcome: 'delivered', result: '核验通过' }
+  const noteReport = t.mock.fn(async (_agent: unknown, _args: unknown, _callId: string) => ({ ok: true }))
+  const { reportStatus } = createWorkerTools({ noteReport } as any, agent)
+  const rejected = await reportStatus.execute(args, { agent: { id: 'worker-B' }, callId: 'wrong-call' })
+  assert.equal(rejected.ok, false)
+  assert.equal(noteReport.mock.callCount(), 0)
+  assert.deepEqual(await reportStatus.execute(args, { agent, callId: 'call-A' }), { ok: true })
+  assert.deepEqual(noteReport.mock.calls[0].arguments.slice(0, 3), [agent, args, 'call-A'])
 })

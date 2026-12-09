@@ -1,5 +1,6 @@
 import { type SessionSource, type SourceCapabilities, type SourceDigest, type SourceKind, type SourceSessionLite } from './sources/types.js';
 export type { SourceDigest, SourceSessionLite };
+export declare const resultRequestPrefix = "superagent-butler:result:";
 export interface DshSourceOptions {
     ctx: any;
 }

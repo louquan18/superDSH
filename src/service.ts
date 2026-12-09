@@ -13,6 +13,7 @@ import {
   type SourceKind,
 } from './sources/types.js'
 import { Store } from './store.js'
+import { ResultDelivery } from './result-delivery.js'
 import { computeStats, decidePolicy, ruleMeta, type PolicyDecision, type RuleStat } from './policy.js'
 import { labelDecisions } from './label.js'
 import { resolveVersion, type VersionInfo } from './version.js'
@@ -118,6 +119,8 @@ interface WakeWatchState {
 
 export const WORKER_PROMPT = `You are a worker managed by the SuperAgent butler. The butler is a read-only router; it does not do the work. Report your state at the start, at major milestones, before ending a turn, when blocked, and when you need a user decision, using butler_report_status. Keep the report short and factual.
 
+For a 【管家派发】 task, copy dispatchId from that task's message into each report. Use outcome="progress" while working, blocked or waiting for plan approval. When you have finished the requested work, call butler_report_status before your final reply with outcome="delivered", the same dispatchId, and the complete user-facing conclusion in result. Include artifacts and verification where relevant. User acceptance and optional follow-up may remain in next. For an older dispatch message without an ID, omit outcome and result, put the final conclusion in done and leave next empty when the work is finished.
+
 If you are working on a task dispatched by the butler (marked 【管家派发】) and the project is in plan-review mode, do not edit files or run mutating commands before your plan for this task is approved. Call butler_submit_plan with a complete plan and a structured scope (paths/commands). Then end the turn and wait. The host enforces this: a mutating tool call without an approved plan is denied. Do not try to bypass a denial; submit a plan or ask the butler.
 
 If this project is in gate-confirm mode, proceed directly. High-risk or out-of-plan operations will be held for the user; low-risk operations may be approved automatically.`
@@ -133,6 +136,7 @@ export class SuperagentService {
   readonly config: Config
   readonly store: Store
   readonly source: DshSource
+  private readonly results: ResultDelivery
   /** 多来源注册表；P0 只注册 dsh，P1 起按配置注册 claude。 */
   readonly sources: SourceRegistry
   /** P0 版本戳：本次运行的代码版本与配置指纹。 */
@@ -225,6 +229,18 @@ export class SuperagentService {
     this.version = resolveVersion(this.config)
     this.store.setVersion(this.version)
     this.source = new DshSource({ ctx: options.ctx })
+    this.results = new ResultDelivery(
+      this.store,
+      this.source,
+      owner => {
+        const agent = this.agentOf(owner)
+        return this.isButlerAgent(agent) ? agent : undefined
+      },
+      async session => {
+        const sessions = typeof this.ctx.get === 'function' ? this.ctx.get('sessions') : this.ctx.sessions
+        await sessions?.flush?.(session)
+      },
+    )
     this.sources = new SourceRegistry()
     this.sources.register(this.source)
     this.sourceHealth.set('dsh', { enabled: true, available: true, at: now() })
@@ -292,6 +308,7 @@ export class SuperagentService {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.results.stop()
     for (const timer of this.timers) clearInterval(timer)
     this.timers.clear()
     for (const timer of this.evaluateTimers.values()) clearTimeout(timer)
@@ -381,6 +398,7 @@ export class SuperagentService {
       if (this.isButlerAgent(agent)) {
         this.applyButlerModel(agent)
         this.flushButlerNotices(agent)
+        this.results.retry(String(agent.id))
       } else {
         this.installWorker(agent)
       }
@@ -394,6 +412,7 @@ export class SuperagentService {
     if (this.isButlerAgent(agent)) {
       this.applyButlerModel(agent)
       this.flushButlerNotices(agent)
+      this.results.retry(String(agent.id))
       return
     }
     this.installWorker(agent)
@@ -404,6 +423,7 @@ export class SuperagentService {
   private handleAgentStatus(agent: any, status: string): void {
     if (!agent) return
     const id = String(agent.id)
+    if (status === 'idle' && this.isButlerAgent(agent)) this.results.retry(id)
     const runtime = this.runtimes.get(id) ?? this.createRuntime(id)
     runtime.running = status === 'running'
     runtime.lastActivityAt = Math.max(runtime.lastActivityAt, now())
@@ -441,9 +461,10 @@ export class SuperagentService {
     }
 
     if (type === 'user/message' && data?.source?.rpcId) {
+      this.results.onUserMessage(id, data.source, session)
       const requestId = String(data.source.rpcId)
       const dispatch = this.store.findDispatchByRequestId(requestId)
-      if (dispatch && dispatch.status === 'accepted') {
+      if (dispatch?.targetSessionId === id && (dispatch.status === 'accepted' || dispatch.status === 'routing')) {
         dispatch.status = 'delivered'
         dispatch.deliveredAt = now()
         void this.store.putDispatch(dispatch).then(() => this.queueEmit())
@@ -624,6 +645,7 @@ export class SuperagentService {
       this.intents.delete(sessionId)
       if (managed && !managed.isButler) void this.store.putSession({ ...managed, isButler: true })
       if (agent) this.flushButlerNotices(agent)
+      this.results.retry(sessionId)
     } else {
       if (managed?.isButler && sessionId !== this.butlerId) {
         void this.store.putSession({ ...managed, isButler: false })
@@ -995,11 +1017,52 @@ export class SuperagentService {
     return session.agentPreset === BUTLER_PRESET
   }
 
-  async noteReport(agent: any, args: any): Promise<any> {
+  /** Which dispatch message had this worker actually consumed when it made the tool call? */
+  private async reportRequestId(agent: any, callId: string, history: Dispatch[]): Promise<string | undefined> {
+    const requests = new Set(history.map(item => item.requestId))
+    let observed
+    try {
+      const events = agent.session?.snapshotEvents?.() ?? (observed = await this.source.observe(String(agent.id)))?.events
+      let requestId: string | undefined
+      for (const event of events ?? []) {
+        if (event.type === 'tool/call' && event.data?.callId === callId) return requestId
+        const source = event.data?.source
+        if (event.type === 'user/message' && source?.kind === 'user' && requests.has(source.rpcId)) requestId = source.rpcId
+      }
+    } finally {
+      observed?.[Symbol.dispose]?.()
+    }
+    return undefined
+  }
+
+  async noteReport(agent: any, args: any, callId?: string): Promise<any> {
     const sessionId = String(agent.id)
-    const runtime = this.runtimes.get(sessionId) ?? (await this.ensureRuntime(sessionId))
     const soft = parseReportStatus(args, now())
-    if (!soft) return { ok: false, error: 'report_status 至少要有 goal（done/next 可传字符串或字符串数组）' }
+    if (!soft) return { ok: false, error: '报告需包含 goal 或 done/next。outcome 可为 progress 或 delivered；delivered 必须同时提供派发消息中的 dispatchId 和非空 result。' }
+    // Capture the dispatch before any await. A queued reuse can replace it mid-report.
+    const current = this.store.currentDispatch(sessionId)
+    const dispatch = soft.dispatchId ? this.store.getDispatch(soft.dispatchId) : current
+    const mismatch = { ok: false, error: 'dispatch_mismatch', message: '该报告与本会话正在执行的派发不匹配。请核对原派发消息。' }
+    if (soft.dispatchId && dispatch?.targetSessionId !== sessionId) return mismatch
+    const ack = { ok: true, at: soft.reportedAt, ...(dispatch && { dispatchId: dispatch.id }) }
+    if (soft.outcome === 'delivered' && !dispatch?.fromButlerSessionId) {
+      return { ok: false, error: 'dispatch_unowned', message: '这条派发没有原管家，无法投递结果。' }
+    }
+    if (soft.outcome === 'delivered' && dispatch?.fromButlerSessionId && this.results.hasResult(dispatch.fromButlerSessionId, dispatch.id)) return ack
+    if (dispatch && dispatch.id !== current?.id && !(callId && soft.outcome === 'delivered' && dispatch.status === 'superseded')) return mismatch
+    if (dispatch && callId) {
+      const history = this.store.listDispatches().filter(item => item.targetSessionId === sessionId)
+      if (history.length > 1 && await this.reportRequestId(agent, callId, history) !== dispatch.requestId) return mismatch
+    }
+    if (dispatch) soft.dispatchId = dispatch.id
+    if (soft.outcome === 'delivered' && dispatch) {
+      // A delivery is evidence for the owner. It never settles a dispatch, plan or thread.
+      const latest = this.store.getDispatch(dispatch.id)
+      if (!latest || (!isOpenDispatch(latest) && latest.status !== 'superseded')) return mismatch
+      await this.results.queue(dispatch, soft.result!)
+    }
+    const runtime = this.runtimes.get(sessionId) ?? (await this.ensureRuntime(sessionId))
+    if (this.store.currentDispatch(sessionId)?.id !== dispatch?.id) return soft.outcome === 'delivered' ? ack : mismatch
     runtime.softStatus = soft
     const managed: ManagedSession = this.store.getSession(sessionId) ?? {
       sessionId,
@@ -1015,10 +1078,12 @@ export class SuperagentService {
     }
     managed.softStatus = soft
     await this.store.putSession(managed)
-    this.noteProgress(sessionId, soft)
+    if (dispatch && this.store.currentDispatch(sessionId)?.id === dispatch.id && soft.outcome !== 'delivered') {
+      await this.noteProgress(dispatch, soft)
+    }
     this.queueEmit()
     this.scheduleEvaluate(sessionId)
-    return { ok: true, at: soft.reportedAt }
+    return ack
   }
 
   async sendToButler(text: string): Promise<{ sessionId: string; accepted: boolean }> {
@@ -1272,14 +1337,12 @@ export class SuperagentService {
   }
 
   /** §6.4：只对管家派发的任务推进度，手动 session 只更新面板。 */
-  private noteProgress(sessionId: string, soft: SoftStatus): void {
-    const dispatch = this.store.currentDispatch(sessionId)
-    if (!dispatch) return
-    if (
-      dispatch.status !== 'accepted' &&
-      dispatch.status !== 'delivered' &&
-      dispatch.status !== 'error'
-    ) {
+  private async noteProgress(dispatch: Dispatch, soft: SoftStatus): Promise<void> {
+    const sessionId = dispatch.targetSessionId
+    if (!isOpenDispatch(dispatch)) return
+    if (dispatch.fromButlerSessionId && this.results.hasResult(dispatch.fromButlerSessionId, dispatch.id)) {
+      if (this.results.isLegacyCompletion(dispatch.fromButlerSessionId, dispatch.id) &&
+          !soft.outcome && !soft.next.length && soft.done.length) await this.completeDispatch(dispatch, soft)
       return
     }
     const title = this.store.getSession(sessionId)?.title ?? sessionId.slice(0, 8)
@@ -1324,17 +1387,10 @@ export class SuperagentService {
     }
     // 交过计划但还没批（含待审、被要求修改）时，「done 非空 + next 为空」只是交完计划，不算任务完成。
     // 一次计划都没交过的不受影响：只读型派发任务本来就不需要计划，必须能正常收尾。
-    const planPending = this.store.pendingPlan(sessionId)?.dispatchId === dispatch.id
-    const planSubmitted = this.store
-      .listPlans()
-      .some((plan) => plan.dispatchId === dispatch.id)
-    const planMissing =
-      planSubmitted && this.planRequired(dispatch) && !this.store.approvedPlan(dispatch.id)
+    if (soft.outcome === 'progress' || soft.next.length || !soft.done.length) return
     // I-28(2)：worker 自己报完（done 非空 / next 空 / 无 blocker）= 一条可核对的事实。
     // 只记在 dispatch 上，不据此销账；建议销账和 watchdog 文案都读它。
     if (
-      (soft.next?.length ?? 0) === 0 &&
-      (soft.done?.length ?? 0) > 0 &&
       (soft.blockers?.length ?? 0) === 0 &&
       !dispatch.suspectDoneAt
     ) {
@@ -1342,14 +1398,7 @@ export class SuperagentService {
       dispatch.suspectDoneReason = 'report'
       void this.store.putDispatch(dispatch)
     }
-    if (
-      (soft.next?.length ?? 0) === 0 &&
-      (soft.done?.length ?? 0) > 0 &&
-      !planPending &&
-      !planMissing
-    ) {
-      void this.completeDispatch(dispatch, title, soft)
-    }
+    await this.completeDispatch(dispatch, soft)
   }
 
   /** 新开一条活。标题取派发首行，参与者先放目标会话。 */
@@ -1524,14 +1573,21 @@ export class SuperagentService {
     return { ok: true, threadId, state, archivedBlockers: before }
   }
 
-  private async completeDispatch(
-    dispatch: Dispatch,
-    title: string,
-    soft: SoftStatus,
-  ): Promise<void> {
-    if (dispatch.status === 'completed') return
-    dispatch.status = 'completed'
-    await this.store.putDispatch(dispatch)
+  private canCompleteReport(dispatch: Dispatch): boolean {
+    if (this.store.currentDispatch(dispatch.targetSessionId)?.id !== dispatch.id) return false
+    const plans = this.store.listPlans().filter(plan => plan.dispatchId === dispatch.id)
+    if (plans.some(plan => plan.status === 'pending_review')) return false
+    return !plans.length || !this.planRequired(dispatch) || Boolean(this.store.approvedPlan(dispatch.id))
+  }
+
+  private async completeDispatch(dispatch: Dispatch, soft: SoftStatus): Promise<void> {
+    if (!this.canCompleteReport(dispatch)) return
+    if (dispatch.fromButlerSessionId) {
+      // A crash or failed write before durable enqueue must leave the legacy report retryable.
+      await this.results.queue(dispatch, soft.done.join('\n'), true)
+      if (!this.results.isLegacyCompletion(dispatch.fromButlerSessionId, dispatch.id) || !this.canCompleteReport(dispatch)) return
+    }
+    await this.store.putDispatch({ ...this.store.getDispatch(dispatch.id)!, status: 'completed' })
     await this.settleThread(dispatch.threadId)
     await this.store.appendAudit({
       sessionId: dispatch.targetSessionId,
@@ -1543,24 +1599,6 @@ export class SuperagentService {
       by: 'butler-auto',
       note: firstLine(soft.goal ?? dispatch.text, 120),
     })
-    this.queueProgress(
-      dispatch.targetSessionId,
-      [
-        '【SuperAgent 进度】',
-        `- ${title}：任务完成`,
-        soft.done?.length ? `- 完成 ${soft.done.length} 项：${truncate(soft.done.slice(-2).join('；'), 120)}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n'),
-      dispatch.fromButlerSessionId,
-      this.progressNotice(
-        dispatch.targetSessionId,
-        `${title}：任务完成`,
-        soft.done?.length ? truncate(soft.done.slice(-2).join('；'), 200) : undefined,
-        { category: 'dispatch' },
-      ),
-      { urgent: true },
-    )
     this.queueEmit()
   }
 
@@ -1941,7 +1979,8 @@ export class SuperagentService {
     if (!config.enabled) return
     if (!isOpenDispatch(dispatch)) return
     const butlerId = dispatch.fromButlerSessionId
-    if (!butlerId) return
+    // 已交付但仍待用户销账的派发，由结果消息负责唤醒。
+    if (!butlerId || this.results.hasResult(butlerId, dispatch.id)) return
     if (!this.canManageWorker(butlerId, dispatch.targetSessionId) ||
         !this.resolveButlerTarget(butlerId).target) return
     const wakeCount = this.wakeCounts.get(dispatch.id) ?? 0
@@ -4124,34 +4163,39 @@ export class SuperagentService {
       const text = digestText(digest, 600)
       if (text) related += `\n相关背景（${relatedId}）：\n${text}`
     }
-    const message = `【管家派发】\n任务：${input.text}\n工作区：${input.project.cwd}${
+    const message = `【管家派发】\ndispatchId: ${dispatch.id}\n任务：${input.text}\n工作区：${input.project.cwd}${
       related ? `\n${related}` : ''
     }\n要求：先确认目标；按当前项目模式执行（计划审查/卡点确认）。`
+    let sendError: string | undefined
     try {
       await this.source.prompt(input.targetSessionId, message, requestId)
-      dispatch.status = 'accepted'
-      dispatch.acceptedAt = now()
     } catch (error) {
-      dispatch.status = 'failed'
-      dispatch.error = asText(error)
+      sendError = asText(error)
     }
-    // prompt 期间 worker 可能已经上报，noteReport 会把新签名合并进游标；
-    // 以持久化记录为准，别用创建时的种子把它覆盖回去。
-    const persisted = this.store.getDispatch(dispatch.id)
-    if (persisted?.progress) dispatch.progress = persisted.progress
-    await this.store.putDispatch(dispatch)
+    // The worker may have already consumed the message, reported or been reassigned.
+    const persisted = this.store.getDispatch(dispatch.id)!
+    if (persisted.status === 'routing') {
+      if (sendError !== undefined) {
+        persisted.status = 'failed'
+        persisted.error = sendError
+      } else {
+        persisted.status = 'accepted'
+        persisted.acceptedAt = now()
+      }
+      await this.store.putDispatch(persisted)
+    }
     await this.store.appendAudit({
       sessionId: input.targetSessionId,
       kind: 'dispatch',
-      action: dispatch.status === 'accepted' ? 'dispatch' : 'dispatch_failed',
-      decision: dispatch.status,
+      action: persisted.status === 'failed' ? 'dispatch_failed' : 'dispatch',
+      decision: persisted.status,
       by: 'butler-chat',
       dispatchId: dispatch.id,
       ruleId: 'dispatch_route',
       note: input.reason,
     })
     this.queueEmit()
-    return { ...dispatch, delivery }
+    return { ...persisted, delivery }
   }
 
   async sendToSession(sessionId: string, text: string): Promise<void> {
@@ -4714,7 +4758,7 @@ export class SuperagentService {
     const audit = this.store.listAudit().filter((entry) =>
       !butlerSessionId || (entry.sessionId &&
         (visibleSession(entry.sessionId) || entry.sessionId === butlerSessionId)),
-    ).slice(0, 100)
+    ).slice(0, 100).map(({ resultMessage: _payload, ...summary }) => summary)
     const blockerNotices: ButlerNotice[] = blockers.map((blocker) => {
       const dispatch = this.store.currentDispatch(blocker.sessionId)
       const dispatchInProgress = Boolean(
@@ -4901,6 +4945,7 @@ export class SuperagentService {
 
   private async scan(): Promise<void> {
     if (this.disposed) return
+    this.results.retry()
     // 临时注入失败的审批也在离线队列里，在线管家无需重连即可重试。
     for (const [target, queue] of [...this.pendingButlerNotices]) {
       if (!queue.some(item => item.source?.notice?.category === 'approval')) continue
@@ -5004,7 +5049,7 @@ export class SuperagentService {
       await this.checkWorkerModel(selected)
       await this.selectWorkerModel(dispatch.targetSessionId, selected)
     }
-    await this.source.prompt(dispatch.targetSessionId, `【管家派发】\n任务：${dispatch.text}`, dispatch.requestId)
+    await this.source.prompt(dispatch.targetSessionId, `【管家派发】\ndispatchId: ${dispatch.id}\n任务：${dispatch.text}`, dispatch.requestId)
   }
 
   private async recover(): Promise<void> {
@@ -5029,6 +5074,7 @@ export class SuperagentService {
         const delivered = await this.source
           .findDelivered(dispatch.targetSessionId, dispatch.requestId)
           .catch(() => false)
+        if (this.store.getDispatch(dispatch.id)?.status !== 'accepted') continue
         if (delivered) {
           dispatch.status = 'delivered'
           dispatch.deliveredAt = now()
@@ -5045,7 +5091,7 @@ export class SuperagentService {
             // retry
           }
         }
-        if (!retried) {
+        if (!retried && this.store.getDispatch(dispatch.id)?.status === 'accepted') {
           dispatch.status = 'failed'
           dispatch.error = '重启后重试投递失败'
           await this.store.putDispatch(dispatch)
@@ -5057,9 +5103,11 @@ export class SuperagentService {
         if (targetExists) {
           try {
             await this.redeliverDispatch(dispatch)
+            if (this.store.getDispatch(dispatch.id)?.status !== 'routing') continue
             dispatch.status = 'accepted'
             dispatch.acceptedAt = now()
           } catch {
+            if (this.store.getDispatch(dispatch.id)?.status !== 'routing') continue
             dispatch.status = 'failed'
             dispatch.error = '重启后重试投递失败'
           }

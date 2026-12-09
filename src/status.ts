@@ -174,7 +174,8 @@ export function applySessionEvent(
     const name = String(data?.name ?? '')
     const args = safeJson(String(data?.arguments ?? '')) ?? {}
     runtime.toolCalls.set(callId, { callId, name, args, at })
-    if (name === 'butler_report_status') {
+    // A bound report needs the service's ownership check before it can become session state.
+    if (name === 'butler_report_status' && args.dispatchId === undefined && args.outcome === undefined) {
       const soft = parseReportStatus(args, at)
       if (soft) runtime.softStatus = soft
     }
@@ -295,12 +296,22 @@ function toItems(value: any): string[] {
 
 export function parseReportStatus(args: any, at = Date.now()): SoftStatus | undefined {
   if (!args || typeof args !== 'object') return undefined
+  const { outcome } = args
+  if (outcome !== undefined && outcome !== 'progress' && outcome !== 'delivered') return undefined
+  const dispatchId = typeof args.dispatchId === 'string' ? args.dispatchId.trim() : ''
+  if (args.dispatchId !== undefined && !dispatchId) return undefined
+  const result = typeof args.result === 'string' ? args.result.trim() : ''
+  if (outcome === 'delivered' && (!dispatchId || !result)) return undefined
+  if (outcome !== 'delivered' && args.result !== undefined) return undefined
   const goal = typeof args.goal === 'string' ? truncate(args.goal, 1000) : ''
   const done = toItems(args.done)
   const next = toItems(args.next)
   if (!goal && done.length === 0 && next.length === 0) return undefined
   return {
     goal,
+    ...(dispatchId && { dispatchId }),
+    ...(outcome && { outcome }),
+    ...(result && { result }),
     done,
     next,
     blockers: toItems(args.blockers),

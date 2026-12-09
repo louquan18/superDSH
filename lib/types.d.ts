@@ -26,8 +26,13 @@ export type ApprovalStatus = 'pending' | 'auto_approved' | 'user_approved' | 'us
 export type Risk = 'low' | 'high' | 'unknown';
 export type WorkerModelTier = 'default' | 'complex' | 'vision';
 export type Json = any;
+export type WorkerReportOutcome = 'progress' | 'delivered';
 export interface SoftStatus {
     goal: string;
+    dispatchId?: string;
+    outcome?: WorkerReportOutcome;
+    /** 可直接转述给用户的交付正文，保留换行。 */
+    result?: string;
     done: string[];
     next: string[];
     blockers: string[];
@@ -286,6 +291,8 @@ export interface AuditEntry {
     callId?: string;
     argsSummary?: string;
     note?: string;
+    /** 结果首次入队时持久化的宿主消息。审计快照仅展示投递状态。 */
+    resultMessage?: string;
     /** 改投三要素（I-37）：原目标 / 最终目标 / 原因，结构化可查，不必从 note 里抠。 */
     fromButlerId?: string;
     toButlerId?: string;

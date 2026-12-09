@@ -1,6 +1,6 @@
 # SuperAgent 管家（@local/dsh-superagent-butler）
 
-当前版本 **0.5.0**（2026-12-03）
+当前版本 **0.5.1**（2026-12-09）
 
 改动记录见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -69,6 +69,8 @@ dsh web
 
 bundle patch 会插入两项：`superagent-butler`（Host 服务 + 面板）和 `preset-superagent-butler`（只读管家 preset，含 `tool-fs` 只读配置与 `tool-fs-search`）。
 
+插件清单声明的宿主范围为 `^0.2.1-rc.2`，包含 `0.2.1` 起的 `0.2.x` 正式版。按标准 semver，其他补丁版本的 RC 需要单独匹配。本机已有 dsh `0.2.2-rc.1` 的运行记录，其他宿主版本仍需分别验证。
+
 卸载：`dsh plugin --profile web remove -w @local/dsh-superagent-butler`（并把 bundles 里那一条删掉）。
 
 ## 用起来
@@ -95,7 +97,7 @@ npm run smoke:upgrade    # 历史存储副本升级后逐表核对
 npm run verify         # build + check:client + check:notice + test + smoke:cold-start + smoke:upgrade
 ```
 
-2026-12-03 的验证记录为 **405 个 tests 通过**，`build`、`check:client`、`check:notice`、`typecheck` 通过。当前环境没有 `dsh` 命令，真实启动和存储升级两个冒烟尚未完成，完整 `verify` 尚未验证。冒烟脚本遇到缺少 profile 或历史数据会输出 `SKIP` 并以 0 退出，验收时需确认实际执行结果。
+2026-12-09 在 dsh `0.2.2-rc.1` 的隔离 profile 中通过了冷启动、交付结果和历史存储升级验证。使用内存模型驱动真实 worker 工具和宿主队列，原管家忙时重复交付，主会话收到一条结果并回复一次，另一管家收到零条。历史 v1/v2 存储使用临时副本。验证通过宿主服务接口完成，浏览器和 Web HTTP 路径需另测。
 
 浏览器级验证（用真实 Chrome 打开面板，检查挂载、tab、控制台异常）：
 
@@ -140,7 +142,6 @@ node scripts/verify-web.mjs http://127.0.0.1:3081 "<启动日志里的 token>"
 
 **未验证（诚实清单）**
 
-- 0.5.0 的真实 `dsh` 冷启动和历史存储升级冒烟尚未完成，当前环境没有 `dsh` 命令。
 - **没有在真实浏览器里跑过新的提醒卡片**：`agent.inject` 的结构化消息需要重启 `dsh web` 才会由新的 Host 产出，而重启会关掉当前会话，所以只做到「构建 + 单测 + 集成 + 客户端装载自检」。`scripts/verify-panel-readonly.mjs` 需要带 `--remote-debugging-port=9222` 的 Chrome，这次也没跑。
 - **没有跑过真实模型的端到端流程**：隔离 profile 里没有 API 凭证，管家/worker 的 LLM 回合会以 `error` 结束（插件本身不崩）。所以"管家自己挑 session 派活"、"worker 交计划、批准后继续"这两条链路的**模型行为**没有实测，只有 Host 侧的确定性测试。
 - `tools/pre-execute` 是否覆盖 PTC `run_code` 子调用（设计 §12.7-1）没做 spike；当前把 `run_code` 归为高危工具直接拦。
@@ -198,12 +199,12 @@ Claude Code 来源是**只读旁路**，默认关闭：
 - 生命周期：`status: open → expired`，`progress.ttlMs` 默认 24 小时，`progress.queueLimit` 默认 50 条。
 - 普通进度注入带 `modelOnly: true`，对话过滤阶段进度并保留任务完成、任务失败和无需审查的方案提交结果卡。旧进度消息缺少 `modelOnly` 时也按内容过滤。离线恢复汇总通过 `dispatchNotices` 保留结果卡，汇总正文用于恢复模型上下文。
 - 内部唤醒消息使用 `superagent-butler:wake:` requestId，宿主写入 `source.rpcId`。客户端按该标识过滤内部 wake，路由用的用户消息读取和 `digestText` 摘要也跳过它 —— `src/source.ts`、`src/client/index.ts`。
-- 唤醒管家（默认开，可整段关闭）：
+- 下列配置控制普通进度唤醒。worker 交付结果使用独立消息。
 
 ```yaml
 progress:
   wake:
-    enabled: true        # false = 完全静默
+    enabled: true        # false 关闭普通进度唤醒
     kinds: ['stage_end', 'watchdog']   # 纯里程碑不唤醒
     maxPerDispatch: 2    # 同一条派发最多唤醒几次
     minGapMs: 120000     # 两次唤醒最小间隔；管家 running 时不唤醒
@@ -389,6 +390,22 @@ v0.4.5 后的提交 `e2c606e` 让 `butler_report_status` 的 `done`、`next`、`
 ```
 
 字符串按换行或中英文分号拆分，去掉列表前缀、首尾空白和空项。每字段最多 20 项，每项最多 500 字。中文逗号和顿号保留在原句中。落盘与快照继续输出数组，已有数组调用继续可用。工具参数仍需合法 JSON。实现见 `src/worker-tools.ts`、`src/tools.ts`、`src/status.ts`（`parseReportStatus`）。
+
+### 交付结果给派发管家（v0.5.1）
+
+worker 把派发消息中的 `dispatchId` 原样带回。工作完成时用 `outcome: "delivered"` 和 `result` 提交完整结论。`next` 可以保留用户验收或可选后续动作。
+
+```json
+{
+  "goal": "修复卡片按钮",
+  "dispatchId": "dsp_example",
+  "outcome": "delivered",
+  "result": "已修正按钮点击区域。桌面端和移动端回归通过，请在真机上验收。",
+  "next": ["用户真机验收"]
+}
+```
+
+执行中、被阻塞或等待计划审批时用 `outcome: "progress"`。交付结果只通知原派发管家，由它在主会话汇报。管家离线时结果持久保留，恢复后重投。同一派发的重复交付按派发 ID 去重。交付与派发销账分别处理，原有计划审批继续生效。旧 worker 仍可使用 `done` 和 `next` 上报。
 
 ## `/superagent doctor`（只读自检，I-22）
 

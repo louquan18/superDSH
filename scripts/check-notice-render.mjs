@@ -349,8 +349,7 @@ const message = (source) => ({
   type: 'user/message', surfaceOp: 'append', seq: 12, time: NOW,
   data: { id: 'm1', source, content: [{ type: 'text', text: '【管家·自动唤醒】' }] },
 })
-function project(source) {
-  const event = message(source)
+function project(source, event = message(source)) {
   const match = definition.match(event)
   assert.equal(match?.exclusive, true)
   const start = { event, location: { kind: 'unresolved' } }
@@ -377,6 +376,18 @@ const recovered = project({ ...summary, modelOnly: true, dispatchNotices: [progr
 const recoveredText = render(nodeSlot.component(props({ node: recovered })))
 assert.match(recoveredText, /任务完成/)
 assert.doesNotMatch(recoveredText, /阶段结束|离线汇总/)
+
+const deliveredSource = { kind: 'user', rpcId: 'superagent-butler:result:dsp_example' }
+const deliveredEvent = message(deliveredSource)
+const resultBody = '第一项验证通过\n' + '已验证。'.repeat(120) + '\n第二项仍待用户验收'
+deliveredEvent.data.content[0].text = '【管家·交付结果】\n' + JSON.stringify({
+  dispatchId: 'dsp_example', sessionId: 'session-demo', sessionTitle: 'demo worker', result: resultBody,
+})
+const deliveredRow = render(nodeSlot.component(props({ node: project(deliveredSource, deliveredEvent) })))
+assert.match(deliveredRow, /demo worker：交付结果/)
+assert.ok(deliveredRow.includes(resultBody), 'the card retains the complete multiline result')
+assert.doesNotMatch(deliveredRow, /dispatchId|rpcId/)
+assert.equal(definition.match({ ...deliveredEvent, data: { ...deliveredEvent.data, source: { kind: 'user' } } }), null)
 
 // 1) 未处理的提醒：有按钮，能点，点了会打 blocker_action
 const openRow = render(
