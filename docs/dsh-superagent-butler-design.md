@@ -733,8 +733,8 @@ pending ──► auto_approved   (butler-auto：低风险/计划内)
 
 1. **显式路径**：绝对路径、`~/...`、`./...`，`realpath` 后存在且是目录 → 用它。
 2. **已注册 workspace**：消息里出现 workspace 的 `title` 或 `path`（最长匹配优先）；也支持 `@<title>`。
-3. **当前/最近会话**：如果消息是「继续 / 刚才那个 / 这个项目」，取最近活跃的 worker session 的 `cwd` 所属项目。
-4. **管家会话的 cwd**：默认工作区；只在没有其他线索时使用。
+3. 管家会话有有效 `cwd` 时，用该目录新建 worker，并按目录筛选可自动复用的候选。同一注册工作区内的子目录保留各自的启动路径。
+4. 缺少会话目录时，再考虑最近派发、已知项目及宿主默认目录。
 5. **无法推断**：返回 `clarify { reason:'workspace_ambiguous', candidates }`；管家在聊天里问「是 <A> 还是 <B>？」；面板显示待选工作区。
 6. **路径不存在/不是目录**：返回 `clarify { reason:'workspace_missing' }`；不要自动创建目录。
 
@@ -790,7 +790,7 @@ interface RouteCandidate {
 **第三步：Host 校验**
 
 - `reuse`：目标必须在本次返回的候选集中，或是用户显式指定的 session；否则拒绝并返回原因。
-- `new`：`cwd` 必须存在且是目录（§5.2 第 6 条）。
+- `new` 的 `cwd` 可由管家当前目录推断，显式提供时须为已存在的绝对目录。
 - 目标 running → `delivery:'queue'`；idle → `delivery:'wake'`。由 Host 根据硬状态决定，不由模型决定。
 - 校验失败不自动改成别的决策，把错误返回给管家，由它重新选择或问用户。
 

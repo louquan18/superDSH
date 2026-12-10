@@ -419,6 +419,9 @@ assert.match(panel, /概览/)
 assert.match(panel, /日志/)
 assert.match(panel, /明细/)
 assert.match(panel, /这里只读/, 'panel states it is read-only')
+assert.match(panel, /需要关注/, 'overview prioritizes items requiring attention')
+assert.match(panel, /交付健康/, 'overview includes delivery health')
+assert.match(panel, /任务态势/, 'overview includes task posture')
 
 const FORBIDDEN = [
   '标记完成',

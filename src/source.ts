@@ -78,7 +78,7 @@ export class DshSource implements SessionSource {
       const record = (records ?? []).find((item: any) => String(item.header?.id) === id)
       const header = record?.header ?? summary
       if (!header) continue
-      const cwd = header.cwd ?? summary?.cwd
+      const cwd = summary?.projections?.values?.workingDirectory ?? header.cwd ?? summary?.cwd
       out.push({
         sessionId: id,
         source: 'dsh',

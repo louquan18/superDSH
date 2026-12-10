@@ -713,8 +713,8 @@ export type RouteDecision =
     }
   | {
       kind: 'new'
-      projectKey: string
-      cwd: string
+      projectKey?: string
+      cwd?: string
       reason: string
       relatedSessionIds?: string[]
       modelTier?: WorkerModelTier

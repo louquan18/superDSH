@@ -148,6 +148,7 @@ export function registerCommand(ctx: any, service: SuperagentService): void {
                 text,
                 // 在某个管家会话里执行的命令：提醒回到这个管家；在别处执行则广播给所有管家
                 service.isButlerAgentSession(invocation?.agent) ? String(invocation.agent.id) : undefined,
+                undefined, { explicitTargetId: sessionId },
               )
               if (result?.ok === false) return fail(String(result.message ?? result.error))
               if (result?.kind === 'clarify') {

@@ -125,6 +125,12 @@ If you are working on a task dispatched by the butler (marked 【管家派发】
 
 If this project is in gate-confirm mode, proceed directly. High-risk or out-of-plan operations will be held for the user; low-risk operations may be approved automatically.`
 
+interface DispatchRoute {
+  workspaceKey?: string
+  cwd?: string
+  explicitTargetId?: string
+}
+
 interface ServiceOptions {
   ctx: any
   config: Config
@@ -3690,8 +3696,8 @@ export class SuperagentService {
     cwd?: string,
     butlerSessionId?: string,
   ): Promise<any> {
-    const project = await this.resolveProjectForText(text, workspaceKey, cwd, butlerSessionId)
-    if (!project) {
+    const directory = await this.dispatchDirectory(text, workspaceKey, cwd, butlerSessionId)
+    if (!directory) {
       return {
         kind: 'clarify',
         reason: 'workspace_ambiguous',
@@ -3701,6 +3707,8 @@ export class SuperagentService {
           )),
       }
     }
+    const workerCwd = await canonicalPath(directory)
+    const project = this.ensureProjectForCwd(workerCwd)
     const sessions = await this.listSessions()
     const archived = new Set<string>(
       (() => {
@@ -3717,14 +3725,16 @@ export class SuperagentService {
       if (!session.cwd) continue
       // §9.4：外部来源只读，不进候选（否则管家会把任务派给送不进去的会话）
       if (this.sources.ownerOf(session.sessionId).capabilities.send !== true) continue
-      const sessionProject = this.ensureProjectForCwd(session.cwd)
+      const effective = await this.sessionDirectory(this.agentOf(session.sessionId), session.cwd)
+      const sessionCwd = await canonicalPath(effective ?? session.cwd)
+      const sessionProject = this.ensureProjectForCwd(sessionCwd)
       const runtime = this.runtimes.get(session.sessionId)
       const hardStatus = this.hardStatusFor(session.sessionId)
       const dispatch = this.store.currentDispatch(session.sessionId)
       routerSessions.push({
         sessionId: session.sessionId,
         title: session.title,
-        cwd: session.cwd,
+        cwd: sessionCwd,
         projectKey: sessionProject.key,
         isButler: this.isButlerSessionRow(session),
         isRoot: session.origin !== 'subagent' && !session.parentSessionId,
@@ -3742,7 +3752,7 @@ export class SuperagentService {
     }
     const candidates = buildCandidates({
       projectKey: project.key,
-      sessions: routerSessions,
+      sessions: butlerSessionId ? routerSessions.filter(session => session.cwd === workerCwd) : routerSessions,
       windowDays: this.config.routingWindowDays,
       maxCandidates: this.config.routingMaxCandidates,
       now: now(),
@@ -3780,33 +3790,45 @@ export class SuperagentService {
     return {
       kind: 'candidates',
       project: this.projectForButler(project, butlerSessionId),
-      workspace: project.cwd,
+      workspace: workerCwd,
       explicitTargetId: explicit,
       candidates,
     }
   }
 
-  private async resolveProjectForText(
+  private async sessionDirectory(agent: any, fallback?: string): Promise<string | undefined> {
+    if (!agent?.session) return fallback
+    const service = typeof this.ctx.get === 'function' ? this.ctx.get('workingDirectory') : this.ctx.workingDirectory
+    return service?.get?.(agent.session) ?? await service?.ensure?.(agent) ?? agent.session.header?.cwd ?? fallback
+  }
+
+  private async dispatchDirectory(
     text: string,
     workspaceKey?: string,
     cwd?: string,
     butlerSessionId?: string,
-  ): Promise<Project | undefined> {
+  ): Promise<string | undefined> {
+    const agent = butlerSessionId ? this.agentOf(butlerSessionId) : undefined
+    const ownerCwd = butlerSessionId ? await this.sessionDirectory(agent, this.store.getSession(butlerSessionId)?.cwd) : undefined
+    if (cwd) {
+      const directory = await canonicalPath(cwd, ownerCwd)
+      return await isDirectory(directory) ? directory : undefined
+    }
     if (workspaceKey) {
       const project = this.store.getProject(workspaceKey)
-      if (project) return project
-    }
-    if (cwd) {
-      const canonical = await canonicalPath(cwd)
-      if (await isDirectory(canonical)) return this.ensureProjectForCwd(canonical)
+      if (project) return project.cwd
     }
     const explicitPath = parseExplicitPath(text)
     if (explicitPath) {
-      const canonical = await canonicalPath(explicitPath)
-      if (await isDirectory(canonical)) return this.ensureProjectForCwd(canonical)
+      const directory = await canonicalPath(explicitPath, ownerCwd)
+      if (await isDirectory(directory)) return directory
     }
     const mention = parseWorkspaceMention(text, this.workspaceList())
-    if (mention) return this.ensureProjectForCwd(mention.cwd)
+    if (mention) return mention.cwd
+    if (ownerCwd) {
+      const directory = await canonicalPath(ownerCwd)
+      return await isDirectory(directory) ? directory : undefined
+    }
     const recentDispatch = this.store
       .listDispatches()
       .filter((dispatch) => !butlerSessionId || this.ownsDispatch(butlerSessionId, dispatch))
@@ -3814,22 +3836,16 @@ export class SuperagentService {
       .find((dispatch) => dispatch.workspaceKey)
     if (recentDispatch) {
       const project = this.store.getProject(recentDispatch.workspaceKey)
-      if (project) return project
-    }
-    if (butlerSessionId) {
-      const ownCwd = this.store.getSession(butlerSessionId)?.cwd ??
-        this.agentOf(butlerSessionId)?.session?.header?.cwd
-      if (ownCwd && await isDirectory(ownCwd)) return this.ensureProjectForCwd(ownCwd)
+      if (project) return project.cwd
     }
     const projects = this.store.listProjects().filter((project) => !butlerSessionId ||
       this.store.listDispatches().some((dispatch) =>
         this.ownsDispatch(butlerSessionId, dispatch) && dispatch.workspaceKey === project.key,
       ))
-    if (projects.length === 1) return projects[0]
+    if (projects.length === 1) return projects[0].cwd
     const defaultCwd = this.defaultCwd()
     if (await isDirectory(defaultCwd)) {
-      const defaultProject = this.ensureProjectForCwd(defaultCwd)
-      if (defaultProject) return defaultProject
+      return canonicalPath(defaultCwd)
     }
     return undefined
   }
@@ -3855,7 +3871,7 @@ export class SuperagentService {
         error: `decision.kind 必须是 'new' | 'reuse' | 'clarify'（实际收到 ${kind == null ? '空' : JSON.stringify(kind)}；收到键：${received}）。${example}`,
       }
     }
-    if (kind === 'new' && typeof input.cwd !== 'string') {
+    if (kind === 'new' && input.cwd !== undefined && (typeof input.cwd !== 'string' || !path.isAbsolute(input.cwd))) {
       return {
         decision,
         error: `decision.kind='new' 需要 cwd 绝对路径（收到键：${received}）。${example}`,
@@ -3901,6 +3917,7 @@ export class SuperagentService {
     text: string,
     fromButlerSessionId?: string,
     watchdog?: any,
+    route?: DispatchRoute,
   ): Promise<any> {
     const normalized = this.normalizeDecision(decision)
     if (normalized.error) {
@@ -3930,7 +3947,7 @@ export class SuperagentService {
     }
     if (lock) this.modelDispatches.add(lock)
     try {
-      return await this.dispatchToWorker(decision, text, fromButlerSessionId, watchdog, selection)
+      return await this.dispatchToWorker(decision, text, fromButlerSessionId, watchdog, selection, route)
     } finally {
       if (lock) this.modelDispatches.delete(lock)
     }
@@ -3942,9 +3959,16 @@ export class SuperagentService {
     fromButlerSessionId: string | undefined,
     watchdog: any,
     selection?: WorkerModel,
+    route?: DispatchRoute,
   ): Promise<any> {
     if (decision.kind === 'new') {
-      const canonical = await canonicalPath(decision.cwd)
+      const owner = fromButlerSessionId && this.isButlerSessionRow({ sessionId: fromButlerSessionId })
+      if (!decision.cwd && !owner && !route?.cwd && !route?.workspaceKey) {
+        return { kind: 'clarify', reason: 'invalid_decision', message: '新建 worker 需要工作目录 cwd。' }
+      }
+      const directory = decision.cwd ?? await this.dispatchDirectory(text, route?.workspaceKey, route?.cwd, fromButlerSessionId)
+      if (!directory) return { kind: 'clarify', reason: 'workspace_missing' }
+      const canonical = await canonicalPath(directory)
       if (!(await isDirectory(canonical))) {
         return { kind: 'clarify', reason: 'workspace_missing' }
       }
@@ -3969,6 +3993,7 @@ export class SuperagentService {
           selection,
           text,
           targetSessionId,
+          cwd: canonical,
           project,
           mode: 'new',
           reason: decision.reason,
@@ -4012,12 +4037,23 @@ export class SuperagentService {
     if (fromButlerSessionId && owner && owner !== fromButlerSessionId) {
       return { kind: 'clarify', reason: 'worker_not_owned', sessionId: target.sessionId }
     }
-    const project = this.ensureProjectForCwd(target.cwd ?? this.defaultCwd())
+    const targetAgent = this.agentOf(target.sessionId)
+    let targetCwd = await this.sessionDirectory(targetAgent, target.cwd)
+    if (!targetAgent && fromButlerSessionId) {
+      const observed = await this.source.observe(target.sessionId)
+      try {
+        targetCwd = observed?.projections?.values?.workingDirectory ?? targetCwd
+      } finally {
+        observed?.[Symbol.dispose]?.()
+      }
+    }
+    targetCwd ??= this.defaultCwd()
+    const project = this.ensureProjectForCwd(targetCwd)
     const routerSessions: RouterSession[] = sessions.map((session) => ({
       sessionId: session.sessionId,
       title: session.title,
       cwd: session.cwd,
-      projectKey: session.cwd ? this.ensureProjectForCwd(session.cwd).key : undefined,
+      projectKey: session.sessionId === target.sessionId ? project.key : session.cwd ? this.ensureProjectForCwd(session.cwd).key : undefined,
       isButler: this.isButlerSessionRow(session),
       isRoot: session.origin !== 'subagent' && !session.parentSessionId,
       archived: false,
@@ -4044,10 +4080,16 @@ export class SuperagentService {
       now: now(),
       topicRecentMessages: this.config.topicRecentMessages,
     })
-    const explicit = parseExplicitTarget(
+    const explicit = route?.explicitTargetId ?? parseExplicitTarget(
       text,
       sessions.map((session) => ({ sessionId: session.sessionId, title: session.title })),
     )
+    if (fromButlerSessionId && explicit !== target.sessionId) {
+      const directory = await this.dispatchDirectory(text, route?.workspaceKey, route?.cwd, fromButlerSessionId)
+      if (!directory || await canonicalPath(directory) !== await canonicalPath(targetCwd)) {
+        return { kind: 'clarify', reason: 'workspace_ambiguous', message: '目标 worker 的工作目录与本次派发不符，请在目标目录新建 worker。' }
+      }
+    }
     const validation = validateDecision({
       decision,
       candidates,
@@ -4079,6 +4121,7 @@ export class SuperagentService {
       selection,
       text,
       targetSessionId: decision.sessionId,
+      cwd: targetCwd,
       project,
       mode: 'reuse',
       // 取代了上一条派发 = 同一件活，沿用它的 thread
@@ -4102,6 +4145,7 @@ export class SuperagentService {
 
   private async startDispatch(input: {
     selection?: WorkerModel
+    cwd?: string
     /** 续活：上一条被取代 / 改派前的派发属于同一件活时传入，沿用它的 thread。 */
     reuseThreadId?: string
     text: string
@@ -4163,7 +4207,7 @@ export class SuperagentService {
       const text = digestText(digest, 600)
       if (text) related += `\n相关背景（${relatedId}）：\n${text}`
     }
-    const message = `【管家派发】\ndispatchId: ${dispatch.id}\n任务：${input.text}\n工作区：${input.project.cwd}${
+    const message = `【管家派发】\ndispatchId: ${dispatch.id}\n任务：${input.text}\n工作区：${input.cwd ?? input.project.cwd}${
       related ? `\n${related}` : ''
     }\n要求：先确认目标；按当前项目模式执行（计划审查/卡点确认）。`
     let sendError: string | undefined

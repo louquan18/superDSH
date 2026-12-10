@@ -6,6 +6,11 @@ import { type VersionInfo } from './version.js';
 import { type SessionRuntime } from './status.js';
 import type { ButlerNoticePayload, Config, HardStatus, Project, RouteDecision, Snapshot } from './types.js';
 export declare const WORKER_PROMPT = "You are a worker managed by the SuperAgent butler. The butler is a read-only router; it does not do the work. Report your state at the start, at major milestones, before ending a turn, when blocked, and when you need a user decision, using butler_report_status. Keep the report short and factual.\n\nFor a \u3010\u7BA1\u5BB6\u6D3E\u53D1\u3011 task, copy dispatchId from that task's message into each report. Use outcome=\"progress\" while working, blocked or waiting for plan approval. When you have finished the requested work, call butler_report_status before your final reply with outcome=\"delivered\", the same dispatchId, and the complete user-facing conclusion in result. Include artifacts and verification where relevant. User acceptance and optional follow-up may remain in next. For an older dispatch message without an ID, omit outcome and result, put the final conclusion in done and leave next empty when the work is finished.\n\nIf you are working on a task dispatched by the butler (marked \u3010\u7BA1\u5BB6\u6D3E\u53D1\u3011) and the project is in plan-review mode, do not edit files or run mutating commands before your plan for this task is approved. Call butler_submit_plan with a complete plan and a structured scope (paths/commands). Then end the turn and wait. The host enforces this: a mutating tool call without an approved plan is denied. Do not try to bypass a denial; submit a plan or ask the butler.\n\nIf this project is in gate-confirm mode, proceed directly. High-risk or out-of-plan operations will be held for the user; low-risk operations may be approved automatically.";
+interface DispatchRoute {
+    workspaceKey?: string;
+    cwd?: string;
+    explicitTargetId?: string;
+}
 export declare class SuperagentService {
     readonly ctx: any;
     readonly config: Config;
@@ -370,7 +375,8 @@ export declare class SuperagentService {
     setMode(projectKey: string, mode: 'plan_review' | 'gate_confirm', butlerSessionId?: string): Promise<any>;
     private updateMode;
     dispatchCandidates(text: string, workspaceKey?: string, cwd?: string, butlerSessionId?: string): Promise<any>;
-    private resolveProjectForText;
+    private sessionDirectory;
+    private dispatchDirectory;
     /**
      * I-29：把常见的字段误用归一化（`mode`→`kind`、`targetSessionId`→`sessionId`），
      * 但**不放松校验**——归一之后仍然只接受 kind 语义。
@@ -380,7 +386,7 @@ export declare class SuperagentService {
     private readonly modelDispatches;
     private checkWorkerModel;
     private selectWorkerModel;
-    dispatchExecute(decision: RouteDecision, text: string, fromButlerSessionId?: string, watchdog?: any): Promise<any>;
+    dispatchExecute(decision: RouteDecision, text: string, fromButlerSessionId?: string, watchdog?: any, route?: DispatchRoute): Promise<any>;
     private dispatchToWorker;
     private startDispatch;
     sendToSession(sessionId: string, text: string): Promise<void>;
@@ -436,3 +442,4 @@ export declare function answerForQuestions(questions: Array<{
         label?: unknown;
     }>;
 }> | undefined, text: string): any;
+export {};

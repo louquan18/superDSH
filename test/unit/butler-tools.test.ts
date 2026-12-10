@@ -370,6 +370,20 @@ test('butler_dispatch 候选与执行都传实际 caller id 并保留原参数',
   assert.deepEqual(executeCalls, decisions.map((decision) => [
     decision, '修复问题', caller.agent.id, watchdog,
   ]))
+
+  const decision = { kind: 'new' }
+  for (const route of [
+    { cwd: '/tmp/ws' },
+    { workspaceKey: 'project-a' },
+    { cwd: '/tmp/ws', workspaceKey: 'project-a' },
+  ]) {
+    executeCalls.length = 0
+    await dispatch.execute({ text: '修复问题', decision, watchdog, ...route }, caller)
+    assert.deepEqual(executeCalls, [[
+      decision, '修复问题', caller.agent.id, watchdog,
+      { cwd: route.cwd, workspaceKey: route.workspaceKey },
+    ]])
+  }
 })
 
 test('butler_thread 列表将实际 caller id 传给服务', async () => {

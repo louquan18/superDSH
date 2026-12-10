@@ -198,6 +198,8 @@ test('slash dispatch 保留实际 caller owner 参数与用户会话的全局范
       { kind: 'reuse', sessionId: 'worker-a', reason: '用户用 /superagent dispatch 指定' },
       '修复 bug',
       agent?.isButler ? agent.id : undefined,
+      undefined,
+      { explicitTargetId: 'worker-a' },
     ]])
   }
 })

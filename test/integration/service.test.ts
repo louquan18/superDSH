@@ -4556,6 +4556,109 @@ test('管家路由候选只包含自己 worker，显式文本也不会把手动�
   assert.ok(global.candidates.some((item: any) => item.sessionId === manual.id))
 })
 
+async function bootCwdRouting(source: 'get' | 'ensure' | 'header' = 'header') {
+  const { harness, cwd } = await boot()
+  const parent = await realpath(cwd)
+  const child = path.join(parent, 'component')
+  await mkdir(child)
+  harness.ctx.workspaceRegistry.list = () => [{ id: 'repo', title: '测试仓库', path: parent }]
+  const { butler } = await withButler(harness, source === 'header' ? child : parent)
+  // get 接收 session，ensure 接收 agent。保留原 header，模拟管家会话内切过目录。
+  if (source === 'get') {
+    harness.ctx.workingDirectory.get = (session: any) => session === butler.session ? child : session.header.cwd
+  } else if (source === 'ensure') {
+    harness.ctx.workingDirectory.ensure = async (agent: any) => agent === butler ? child : agent.session.header.cwd
+  }
+  const dispatch = createButlerTools(harness.service).find(tool => tool.name === 'butler_dispatch')!
+  const route = (args: Record<string, unknown>) => dispatch.execute(args, { agent: butler })
+  return { harness, parent, child, route }
+}
+
+for (const source of ['get', 'ensure', 'header'] as const) {
+  test(`cwd 路由：省略 new.cwd 时以管家的 ${source} 目录创建并投递`, async () => {
+    const { harness, parent, child, route } = await bootCwdRouting(source)
+    const old = await route({ text: '之前的父目录任务', decision: { kind: 'new', cwd: parent } })
+    assert.equal(harness.sessions.get(old.sessionId)?.cwd, parent)
+
+    const result = await route({ text: '运行组件测试', decision: { kind: 'new' } })
+    assert.equal(result.kind, 'reuse', JSON.stringify(result))
+    assert.notEqual(result.sessionId, old.sessionId)
+    assert.equal(harness.sessions.get(result.sessionId)?.cwd, child)
+    assert.equal(harness.prompts.at(-1)?.sessionId, result.sessionId)
+  })
+}
+
+test('cwd 路由：注册父 workspace 且最近派发在父目录时，候选返回精确子目录和该目录的 worker', async () => {
+  const { child, parent, route } = await bootCwdRouting('get')
+  const local = await route({ text: '组件任务', decision: { kind: 'new', cwd: child } })
+  const old = await route({ text: '仓库任务', decision: { kind: 'new', cwd: parent } })
+  assert.ok(local.dispatchId && old.dispatchId)
+
+  const candidates = await route({ text: '运行测试' })
+  assert.equal(candidates.workspace, child)
+  assert.deepEqual(candidates.candidates.map((item: any) => item.sessionId), [local.sessionId])
+  const result = await route({ text: '运行测试', decision: { kind: 'reuse', sessionId: local.sessionId } })
+  assert.equal(result.sessionId, local.sessionId)
+  assert.ok(result.dispatchId)
+})
+
+test('cwd 路由：执行阶段拒绝普通请求复用父目录 worker，保留原派发', async () => {
+  const { harness, parent, route } = await bootCwdRouting()
+  const old = await route({ text: '仓库任务', decision: { kind: 'new', cwd: parent } })
+  assert.ok(old.dispatchId)
+  const count = harness.prompts.length
+  const result = await route({ text: '继续运行测试', decision: { kind: 'reuse', sessionId: old.sessionId } })
+  assert.equal(result.kind, 'clarify', JSON.stringify(result))
+  assert.equal(harness.prompts.length, count)
+  assert.equal(harness.service.store.currentDispatch(old.sessionId)?.id, old.dispatchId)
+})
+
+for (const target of ['@worker', '文本目录', 'cwd 参数'] as const) {
+  test(`cwd 路由：通过${target}显式指定时允许复用父目录 worker`, async () => {
+    const { harness, parent, route } = await bootCwdRouting()
+    const old = await route({ text: '仓库任务', decision: { kind: 'new', cwd: parent } })
+    assert.ok(old.dispatchId)
+    const args = target === '@worker' ? { text: `继续 @${old.sessionId}` }
+      : target === '文本目录' ? { text: `检查 ${parent}` } : { text: '检查配置', cwd: parent }
+    const candidates = await route(args)
+    assert.ok(candidates.candidates.some((item: any) => item.sessionId === old.sessionId))
+    const count = harness.prompts.length
+    const result = await route({ ...args, decision: { kind: 'reuse', sessionId: old.sessionId } })
+    assert.equal(result.kind, 'reuse', JSON.stringify(result))
+    assert.equal(result.sessionId, old.sessionId)
+    assert.equal(harness.prompts.length, count + 1)
+    assert.equal(harness.prompts.at(-1)?.sessionId, old.sessionId)
+  })
+}
+
+for (const explicit of ['文本目录', 'cwd 参数', 'decision.cwd'] as const) {
+  test(`cwd 路由：new 优先采用${explicit}指定的同级目录`, async () => {
+    const { harness, parent, route } = await bootCwdRouting()
+    const sibling = path.join(parent, 'tools')
+    await mkdir(sibling)
+    const args = explicit === '文本目录' ? { text: `检查 ${sibling}` }
+      : explicit === 'cwd 参数' ? { text: '检查工具', cwd: sibling } : { text: '检查工具' }
+    const decision = explicit === 'decision.cwd' ? { kind: 'new', cwd: sibling } : { kind: 'new' }
+    const result = await route({ ...args, decision })
+    assert.equal(result.kind, 'reuse', JSON.stringify(result))
+    assert.equal(harness.sessions.get(result.sessionId)?.cwd, sibling)
+    assert.equal(harness.prompts.at(-1)?.sessionId, result.sessionId)
+  })
+}
+
+test('cwd 路由：非管家入口 new 缺 cwd 时继续校验，即使已有管家会话', async () => {
+  const { harness, child } = await bootCwdRouting()
+  const worker = harness.addAgent('ordinary-worker', child)
+  const count = harness.sessions.size
+  const promptCount = harness.prompts.length
+  for (const caller of [undefined, worker.id]) {
+    const result = await harness.service.dispatchExecute({ kind: 'new' } as any, '运行测试', caller)
+    assert.equal(result.kind, 'clarify', JSON.stringify(result))
+    assert.equal(harness.sessions.size, count)
+    assert.equal(harness.prompts.length, promptCount)
+  }
+})
+
 test('新派发背景 relatedSessionIds 校验全部 worker，拒绝发生在建会话和读取背景之前', async () => {
   const { harness, cwd, butlerId, second, own, foreign, manual } = await bootOwnership()
   const { service } = harness
